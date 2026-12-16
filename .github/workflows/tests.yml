@@ -1,0 +1,36 @@
+name: "Tests"
+
+# The package has no dependencies, so there is nothing to install: the smoke
+# test checks that every entry point loads and exports its public names on each
+# supported Node version.
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ['18', '20', '22', '24']
+
+    name: Node ${{ matrix.node-version }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v6
+
+      - name: Setup Node ${{ matrix.node-version }}
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Run the tests
+        run: npm test
+
+      # what a release would ship: the three modules, the changelog, the licence and the readme
+      - name: List the package's files
+        run: npm pack --dry-run
