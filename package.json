@@ -2,13 +2,16 @@
 	"name": "@ovos-media/codesafe-client",
 	"version": "0.0.0",
 	"private": true,
-	"description": "Node.js client for ovos codesafe: reports errors, 404s, security events and traffic counters to a codesafe instance, and runs its Shield rules in front of an app. Zero dependencies.",
+	"description": "ovos codesafe for Node.js — from the first threat to the verified patch. Connects a service to codesafe, which detects the attacks on it and the errors in its code, shields against the attack pattern while the fix ships, and proves the fix held.",
 	"keywords": [
 		"codesafe",
 		"error-monitoring",
 		"security",
 		"waf",
+		"web-application-firewall",
 		"virtual-patching",
+		"vulnerability-detection",
+		"nodejs",
 		"koa",
 		"express"
 	],

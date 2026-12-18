@@ -1,8 +1,12 @@
-# ovos codesafe — Node.js client
+<p align="center">
+	<img src="docs/header.png" alt="ovos codesafe — the Node.js client: from the first threat to the verified patch" width="940">
+</p>
 
-The Node.js client for [ovos codesafe](https://ovos.github.io/codesafe/). It connects a Node service to a
-codesafe instance, which detects the attacks on the service and the errors in its code, shields against the
-attack pattern while the fix ships, and proves the fix held.
+# ovos codesafe for Node.js
+
+[ovos codesafe](https://ovos.github.io/codesafe/) works around the clock, end to end: it detects the attacks on your service and the errors in your code, shields against the attack pattern while the fix ships, and proves the fix held. Built for a time when AI writes the exploits.
+
+This package connects a Node.js service to codesafe. It judges each request against codesafe's Shield rules before your routes run, and reports what the service sees: attack probes and failed logins, the npm packages it runs, and the errors in its code. You get **your own codesafe instance** — run for you by ovos, or set up on your own infrastructure for larger organisations. **The package is the client, and it is free** — MIT, zero dependencies, no telemetry of its own. [Talk to us](#talk-to-us) about getting an instance, or [try the live demo](https://codesafe-demo.ovos.at/) first.
 
 - **Reports** errors, 404s, security events (failed logins, permission denials), per-minute traffic counters
   and the installed npm packages (for the CVE sensor).
@@ -15,6 +19,11 @@ attack pattern while the fix ships, and proves the fix held.
 The same rules are judged the same way by the PHP kernel in
 [ovos/php-library](https://github.com/ovos/php-library) and the
 [WordPress plugin](https://github.com/ovos/codesafe-client-wordpress).
+
+## Contents
+
+- [Status](#status) · [Requirements](#requirements) · [Reporting errors](#reporting-errors) · [The Shield](#the-shield)
+- [What leaves the process](#what-leaves-the-process) · [Development](#development) · [Talk to us](#talk-to-us) · [License](#license)
 
 ## Status
 
@@ -102,9 +111,16 @@ The three modules are developed and tested in the codesafe repository, beside th
 conformance corpus, and copied here unchanged; this repository packages them. `npm test` checks that every
 entry point loads and exports its public names.
 
-Report a problem in [the issues](https://github.com/ovos/codesafe-client-node/issues). For a security
-problem, contact ovos media through [ovos.at](https://www.ovos.at) instead of opening a public issue.
+## Talk to us
+
+codesafe is built and run by [ovos](https://ovos.at/) in Vienna. We use it on our own client sites and services every day, which is why it is shaped the way it is.
+
+- **Questions about the package, or a bug in it** — open an [issue](https://github.com/ovos/codesafe-client-node/issues).
+- **Want codesafe for your services?** Write to **[office@ovos.at](mailto:office@ovos.at)**. You get your own instance: we run it for you, or for larger organisations we set one up on your own infrastructure. Happy to just answer whether it fits what you have.
+- **Try it first** — the [live demo](https://codesafe-demo.ovos.at/) needs no login.
 
 ## License
 
-[MIT](LICENSE)
+This package is [MIT](LICENSE) — it is a client, and you can read, fork and audit every line of what runs in your service.
+
+The ovos codesafe it talks to is a commercial product — your own instance, run for you by ovos or set up on your infrastructure. It is not covered by this licence.
