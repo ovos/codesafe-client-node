@@ -24,7 +24,8 @@
  * TypeErrors stay debuggable and group per endpoint), reportAborts
  * (true — a server has no navigation to cancel fetches, so an unhandled
  * AbortError is a real bug; set false to drop them), scrub (RegExp[]
- * applied to urls on top of the default sensitive-query-param redaction),
+ * applied to urls on top of the default sensitive-query-param redaction,
+ * and by the Shield's kernel to a held request's question),
  * sourceContext (true — attach ±5 lines of source around the top stack
  * frame of every error in the chain, same contract as the PHP sender;
  * codesafe renders it in the detail panel and feeds it to AI explain),
@@ -297,7 +298,9 @@ export const SECURITY_KINDS = ['auth_failure', 'auth_success', 'csrf_reject',
 	'privileged_action',
 	// the Shield's own (shield.mjs): a request a rule matched and let through,
 	// one it refused, and a rate rule past its limit
-	'shield_observe', 'shield_block', 'shield_rate'];
+	'shield_observe', 'shield_block', 'shield_rate',
+	// an armed request a witness saw land, and one the Shield would hold or held
+	'shield_landed', 'shield_hold'];
 	
 /**
  * The deploy step (sender.md §7): tell codesafe a release shipped the
@@ -1276,6 +1279,19 @@ function scheduleInventory(delay) {
 	inventoryTimer.unref?.();
 }
 
+/**
+ * The patterns the app gave as `scrub`, as the Shield's kernel reads them
+ * when it writes a question about a held request (shield.mjs Kernel's `own`):
+ * every match goes from the question's uri and marked values, as from a
+ * report's url. Read at each question, so a later init() counts
+ */
+export function ownPatterns() {
+	return {texts: config?.scrub ?? []};
+}
+
+// where the kernel beside this file finds them without the app's wiring
+globalThis[Symbol.for('ovos.codesafe.own')] = ownPatterns;
+
 /** configures the client; without a url and a key it stays off and every call is a no-op */
 export function init(options) {
 	config = {...DEFAULTS, ...options};
@@ -1618,8 +1634,11 @@ function scrubSecrets(text, max) {
 	}
 }
 
-/** the kinds shield.mjs reports — counted against maxShieldPerMinute, not the app's security budget */
-const SHIELD_KINDS = ['shield_observe', 'shield_block', 'shield_rate'];
+/**
+ * The kinds shield.mjs reports — counted against maxShieldPerMinute, not the app's security budget. Read off
+ * SECURITY_KINDS by their prefix: a kind of the Shield's listed there is on this list too
+ */
+const SHIELD_KINDS = SECURITY_KINDS.filter((kind) => kind.startsWith('shield_'));
 
 // rolling window for the Shield's reports, apart from allowSecurity()'s
 let sentShieldTimes = [];

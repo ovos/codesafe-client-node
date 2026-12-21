@@ -255,7 +255,7 @@ export class Wordpress {
 	
 	/**
 	 * The same bytes' fields with their cut: the pairs not read, kept to be asked (Tail), false where all were read
-	 * (a module's optional parseCut(); Facts' queryCut, formCut). `whole` for the body PHP's own reader fills $_POST
+	 * and none took another's place (a module's optional parseCut(); Facts' queryCut, formCut). `whole` for the body PHP's own reader fills $_POST
 	 * from, which does not end at a NUL and counts its pairs its own way (#readPairs()); `most`, the bytes of it whose
 	 * pairs are read. A kernel that asks parseInput() alone reads the fields and no cut
 	 */
@@ -630,15 +630,18 @@ export class Wordpress {
 		const end = header.indexOf('\0');
 		const pairs = (end === -1 ? header : header.slice(0, end)).split(';').map((pair) => pair.replace(/^[ \t\n\v\f\r]+/, ''));
 		
-		return Wordpress.#filed(pairs, true);
+		return Wordpress.#filed(pairs, true)[0];
 	}
 	
 	/**
 	 * parseStr()'s fields, and the pairs it did not read — those past the ones PHP reads as it ships (#readPairs()),
 	 * and from the first that ends past `most` bytes on — kept as sent to be asked (Tail), false where it read them
 	 * all. A site whose max_input_vars is raised reads on, and a parameter among those pairs is another's last value
-	 * or one the first pairs never had: the tail reads it when a rule asks (Tail's fields()). A parameter not among
-	 * them reads the same on every site. The input ends at its first NUL, as it does to PHP's query reader and to
+	 * or one the first pairs never had: the tail reads it when a rule asks (Tail's fields()). A site that lowered it
+	 * reads fewer, and one whose PHP keeps a name another refuses (#refused()) files that pair: where a pair read
+	 * took an earlier one's place, or its name was refused, the pairs are kept too though all were read, and the
+	 * tail reads the values such a site holds (Tail's `complete`). A parameter no such pair names reads the same on
+	 * every site. The input ends at its first NUL, as it does to PHP's query reader and to
 	 * parse_str(); `whole` for a POST body, which PHP's reader reads to its end, only a pair's name ending at a NUL
 	 *
 	 * @returns {[object, false|object]}
@@ -647,20 +650,34 @@ export class Wordpress {
 		const end = whole ? -1 : raw.indexOf('\0');
 		const input = end === -1 ? raw : raw.slice(0, end);
 		const [pairs, rest] = Wordpress.#readPairs(input, most, whole);
+		const [fields, doubled] = Wordpress.#filed(pairs);
 		
-		return [Wordpress.#filed(pairs), rest === input.length ? false : new Wordpress.Tail(input, rest, most)];
+		return [fields, rest === input.length && doubled === null ? false : new Wordpress.Tail(input, rest, most, doubled)];
 	}
 	
-	/** the fields PHP makes of pairs, each as sent, filed one after the other (#file()) */
+	/**
+	 * The fields PHP makes of pairs, each as sent, filed one after the other (#file()), and the top-level keys under
+	 * which one of them took an earlier one's place or had a name PHP refuses — '' among them where the key is not
+	 * told — null for none
+	 *
+	 * @returns {[object, Set<string>|null]}
+	 */
 	static #filed(pairs, cookie = false) {
 		const top = {};
 		// PHP's next free index of each array
 		const next = new WeakMap();
+		let doubled = null;
 		for (const pair of pairs) {
-			Wordpress.#file(top, next, pair, cookie);
+			if (Wordpress.#file(top, next, pair, cookie) !== false) {
+				// the key the pair files under, read off the pair filed alone
+				const alone = {};
+				Wordpress.#file(alone, new WeakMap(), pair, cookie, null, true);
+				doubled ??= new Set();
+				doubled.add(Object.keys(alone)[0] ?? '');
+			}
 		}
 		
-		return top;
+		return [top, doubled];
 	}
 	
 	/** a key as PHP holds it in an array: an integer one moves the array's next free index (`next`) past itself */
@@ -681,12 +698,13 @@ export class Wordpress {
 	/**
 	 * One pair filed into `top` as PHP's php_register_variable_ex() files it (parseStr()); `cookie` for a pair of a
 	 * Cookie header, whose name is not URL-decoded, whose value keeps its `+`, and whose top-level name once set stays
-	 * as it is. A name PHP refuses (#refused()) files nothing. Whether the pair took the place of a value an earlier
-	 * one set; `path`, a list handed in, takes the keys the value was filed under, none where nothing was filed
+	 * as it is. A name PHP refuses (#refused()) files nothing, unless `lenient`: an earlier PHP's reading, which
+	 * files it. Whether the pair took the place of a value an earlier one set, null where its name was refused;
+	 * `path`, a list handed in, takes the keys the value was filed under, none where nothing was filed
 	 *
-	 * @returns {boolean}
+	 * @returns {boolean|null}
 	 */
-	static #file(top, next, pair, cookie = false, path = null) {
+	static #file(top, next, pair, cookie = false, path = null, lenient = false) {
 		const text = Wordpress.#utf8;
 		const at = pair.indexOf('=');
 		const sent = at === -1 ? pair : pair.slice(0, at);
@@ -696,8 +714,11 @@ export class Wordpress {
 		const name = ended.charCodeAt(0) === 0x20 ? ended.replace(/^ +/, '') : ended;
 		const open = name.indexOf('[');
 		const base = (open === -1 ? name : name.slice(0, open)).replace(/[ .]/g, '_');
-		if (base === '' || Wordpress.#refused(base, name)) {
+		if (base === '') {
 			return false;
+		}
+		if (lenient === false && Wordpress.#refused(base, name)) {
+			return null;
 		}
 		const value = text(at === -1 ? '' : (cookie ? Facts.decodeOnce(pair.slice(at + 1)) : Wordpress.#decoded(pair.slice(at + 1))));
 		let replaced = false;
@@ -721,8 +742,8 @@ export class Wordpress {
 				// a `[` never closed: an underscore on the first level, where the rest of the name stays, the name's end below it
 				if (level === 1) {
 					index = `${base}_${name.slice(start).replace(/[ .[]/g, '_')}`;
-					if (Wordpress.#refused(index, name)) {
-						index = undefined;
+					if (lenient === false && Wordpress.#refused(index, name)) {
+						return null;
 					}
 				}
 				break;
@@ -913,11 +934,16 @@ export class Wordpress {
 	/** the spaces before a name that a pattern steps over: one that steps over any run overflows the engine's stack on a long one */
 	static #SPACES = 1024;
 	
+	/** the pairs of one top-level key a tail files when a rule asks of it (Tail's fields()): past them the key is unread */
+	static KEY_PAIRS = 100000;
+	
 	/**
 	 * The pairs of a query or a form that were not read (parsePairs()), as sent: asked whether a parameter is among
 	 * them (names()), read for one a rule asks of (fields()), and read as text for a rule on the whole body (text()).
 	 * Nothing of them is decoded until asked. `input` is what they end, from `from` on; a pair that ends past `most`
-	 * bytes is never decoded
+	 * bytes is decoded only for the parameter a rule asks of, and within as many bytes. `doubled`, the top-level keys
+	 * under which a pair read took an earlier one's place or had a name PHP refuses (#filed()): fields() then reads
+	 * the pairs read too
 	 */
 	static Tail = class {
 		#raw;
@@ -928,6 +954,12 @@ export class Wordpress {
 		
 		/** where the pairs that end past the bytes read begin: the input's length for none */
 		#past;
+		
+		/** the bytes read: the most a parameter's pairs past them may come to and be read */
+		#most;
+		
+		/** the top-level keys under which a pair before `from` took an earlier one's place or had a name PHP refuses; null for none */
+		#doubled;
 		
 		/** what names() answered, by the name asked */
 		#known = new Map();
@@ -940,12 +972,22 @@ export class Wordpress {
 		/** where the names behind more than #SPACES spaces begin in a stretch of the input, once looked for in each */
 		#spaced = new Map();
 		
-		constructor(input, from = 0, most = Infinity) {
+		constructor(input, from = 0, most = Infinity, doubled = false) {
 			this.#input = input;
 			this.#from = from;
+			this.#most = most;
+			this.#doubled = doubled instanceof Set ? doubled : null;
 			this.#raw = input.slice(from);
 			// the pair behind the last `&` within the bytes read ends past them
 			this.#past = input.length <= most ? input.length : input.lastIndexOf('&', most) + 1;
+		}
+		
+		/**
+		 * Whether every pair was read, so that nothing here is unread: the tail holds only what a site that reads
+		 * fewer pairs, or files a refused name, has of them (fields(), text()); it names no parameter (names())
+		 */
+		get complete() {
+			return this.#from === this.#input.length;
 		}
 		
 		/**
@@ -972,13 +1014,15 @@ export class Wordpress {
 		}
 		
 		/**
-		 * What a site may hold of a top-level key the pairs kept name (names()'s keys): null where a pair that ends
-		 * past the bytes read names it, as nothing there is decoded, or where the search cannot be run; else a list,
-		 * empty where no pair kept names it. First the fields of every pair that names it, the ones read before
-		 * included, as a site that reads all of them holds them. Where a pair kept takes the place of an earlier
-		 * value, the kept pairs' own fields follow, one bag for each name as sent, its value the list of those sent
-		 * under it where they are several: a site reads as many pairs as its max_input_vars says, so a value a later
-		 * pair replaces is one some site hands its handler
+		 * What a site may hold of a top-level key the pairs kept name (names()'s keys): null where the pairs that
+		 * name it and end past the bytes read come to more bytes than were read, where more than KEY_PAIRS pairs
+		 * name it, or where the search cannot be run; else a list, empty where no pair kept names it. First the
+		 * fields of every pair that names it, the ones read before included, as a site that reads all of them holds
+		 * them. Where a pair takes the place of an earlier value, the pairs' own fields follow, one bag for each
+		 * name as sent, its value the list of those sent under it where they are several: a site reads as many pairs
+		 * as its max_input_vars says, more or fewer than PHP ships with, so a value a later pair replaces is one some
+		 * site hands its handler. Where PHP refuses a pair's name (#refused()), the fields of a PHP that files it
+		 * come before those
 		 *
 		 * @returns {object[]|null}
 		 */
@@ -1000,63 +1044,107 @@ export class Wordpress {
 		/** fields(), computed */
 		#fieldsOf(asked) {
 			const key = asked.replace(/\*+$/, '');
-			const ways = key === '' || key.includes('\ufffd') ? Wordpress.#ANY_NAME : Wordpress.#spelled(key, key !== asked);
+			const open = key !== asked;
+			// every pair was read, and none under this key replaced another: the fields read are all a site holds of it
+			if (this.complete && this.#doubles(key, open) === false) {
+				return [];
+			}
+			const ways = key === '' || key.includes('\ufffd') ? Wordpress.#ANY_NAME : Wordpress.#spelled(key, open);
 			if (ways === null) {
 				return [];
 			}
-			if (this.#past < this.#input.length && this.#found(ways, this.#input.slice(this.#past), 'past')) {
-				return null;
-			}
-			const within = this.#input.slice(0, this.#past);
+			// a pair past the bytes read names the key: those are read too, while they come to no more bytes than were read
+			const far = this.#past < this.#input.length && this.#found(ways, this.#input.slice(this.#past), 'past');
+			const [within, stretch] = far ? [this.#input, 'whole'] : [this.#input.slice(0, this.#past), 'within'];
 			// where each pair that names the key begins and ends
 			const spans = [];
+			// the bytes of those that end past the bytes read
+			let beyond = 0;
 			const span = (at) => {
 				const found = within.indexOf('&', at);
-				spans.push([at, found === -1 ? within.length : found]);
+				const end = found === -1 ? within.length : found;
+				spans.push([at, end]);
+				beyond+= at >= this.#past ? end - at : 0;
 				
-				return spans.at(-1)[1];
+				return end;
 			};
 			const named = new RegExp(`(?:^|&)(?:[+ ]|%20){0,${Wordpress.#SPACES}}(?:${ways})`, 'g');
 			for (let match = named.exec(within); match !== null; match = named.exec(within)) {
 				const end = span(match.index + (within.charCodeAt(match.index) === 0x26 ? 1 : 0));
+				// a key no site files in so many pairs, or in so many bytes past the cap, is left unread: the work is bounded
+				if (spans.length > Wordpress.KEY_PAIRS || beyond > this.#most) {
+					return null;
+				}
 				// on from the pair's end, and past a match of no length
 				named.lastIndex = Math.max(end, match.index + 1);
 			}
 			// a name behind a longer run of spaces is read where the run ends
 			const behind = new RegExp(`(?:${ways})`, 'y');
 			let sorted = true;
-			for (const at of this.#behindSpaces(within, 'within')) {
+			for (const at of this.#behindSpaces(within, stretch)) {
 				behind.lastIndex = at;
 				if (behind.test(within)) {
 					span(at);
 					sorted = false;
 				}
 			}
+			if (spans.length > Wordpress.KEY_PAIRS || beyond > this.#most) {
+				return null;
+			}
 			if (sorted === false) {
 				spans.sort((one, other) => one[0] - other[0]);
 			}
-			if (spans.some(([at]) => at >= this.#from) === false) {
+			// whether a pair past the ones read names the key: a site that reads on files them all
+			const unread = spans.some(([at]) => at >= this.#from);
+			if (unread === false && this.#doubles(key, open) === false) {
 				return [];
 			}
-			const all = {};
-			const next = new WeakMap();
-			const kept = [];
-			let replaced = false;
-			for (const [at, end] of spans) {
-				const pair = within.slice(at, end);
-				// a pair past the ones read: the keys a site that reads this far files it under, and the value there
-				const path = at >= this.#from ? [] : null;
-				const took = Wordpress.#file(all, next, pair, false, path);
-				if (path !== null) {
+			// the pairs filed one after the other, each with the keys a site that reads this far files it under and its value there
+			const filing = (lenient) => {
+				const all = {};
+				const next = new WeakMap();
+				const kept = [];
+				let replaced = false;
+				let refused = false;
+				for (const [at, end] of spans) {
+					const pair = within.slice(at, end);
+					const path = [];
+					const took = Wordpress.#file(all, next, pair, false, path, lenient);
 					if (path.length > 0) {
 						const named = pair.indexOf('=');
 						kept.push([named === -1 ? pair : pair.slice(0, named), path, path.reduce((node, key) => node[key], all)]);
 					}
-					replaced = replaced || took;
+					replaced = replaced || took === true;
+					refused = refused || took === null;
 				}
+				
+				return [all, kept, replaced, refused];
+			};
+			const [all, kept, replaced, refused] = filing(false);
+			const bags = unread ? [all] : [];
+			if (refused) {
+				// a PHP that keeps the refused name files every pair: its fields, and each of its values apart
+				const [older, every] = filing(true);
+				
+				return [...bags, older, ...Wordpress.#apart(every)];
 			}
 			
-			return replaced ? [all, ...Wordpress.#apart(kept)] : [all];
+			return replaced ? [...bags, ...Wordpress.#apart(kept)] : bags;
+		}
+		
+		/**
+		 * Whether a pair read took an earlier one's place, or had a refused name, under a top-level key asked — one
+		 * that begins with it where `open`, any for '' and for a key whose bytes are no UTF-8 — or under a key not told
+		 */
+		#doubles(key, open) {
+			if (this.#doubled === null) {
+				return false;
+			}
+			if (this.#doubled.has('') || key === '' || key.includes('\ufffd')) {
+				return true;
+			}
+			
+			return open ? [...this.#doubled].some((one) => one.startsWith(key)) : this.#doubled.has(key);
 		}
 		
 		/** whether a pair's name in `raw` is one the pattern reads, behind the spaces PHP drops before a name */
@@ -1103,12 +1191,13 @@ export class Wordpress {
 		/**
 		 * The pairs as `name=value` lines, as Facts.flatten() writes the fields read: the name as PHP reads it
 		 * (parsePairs()) with its brackets as sent — `a[]` stays so, as its index is the count of the pairs a site
-		 * read before it — the value decoded; a pair PHP drops left out, a repeated name once for each pair. One pass
-		 * over the bytes, as a pair costs a crafted body nothing to send; written once
+		 * read before it — the value decoded; a pair PHP drops left out, a repeated name once for each pair. Where a
+		 * pair read took an earlier one's place (`doubled`) the pairs read are written too, so the value replaced
+		 * is in the text. One pass over the bytes, as a pair costs a crafted body nothing to send; written once
 		 */
 		text() {
 			if (this.#lines === null) {
-				const sent = Buffer.from(this.#raw, 'latin1');
+				const sent = Buffer.from(this.#doubled !== null ? this.#input : this.#raw, 'latin1');
 				const hex = (code) => (code >= 0x30 && code <= 0x39 ? code - 0x30 : ((code | 0x20) >= 0x61 && (code | 0x20) <= 0x66 ? (code | 0x20) - 0x57 : -1));
 				// a pair grows by its `=` and its line's end at most
 				const lines = Buffer.allocUnsafe(sent.length + (sent.length >> 1) + 2);
@@ -1513,9 +1602,16 @@ export class Wordpress {
 		return Wordpress.#routedPast(facts.queryCut) || (facts.method.toUpperCase() === 'POST' && Wordpress.#routedPast(facts.formCut));
 	}
 	
-	/** whether a cut (Facts' queryCut, formCut) may hold a parameter of ROUTED_BY: it names one, or says nothing of what lies past */
+	/**
+	 * Whether a cut (Facts' queryCut, formCut) may hold a parameter of ROUTED_BY: it names one, holds another value
+	 * of one that some site reads (Tail's fields()), or says nothing of what lies past
+	 */
 	static #routedPast(cut) {
-		return cut === true || (cut !== null && typeof cut === 'object' && Wordpress.ROUTED_BY.some((name) => Kernel.named(cut, name)));
+		if (cut === true || cut === false || cut === null || typeof cut !== 'object') {
+			return cut === true;
+		}
+		
+		return Wordpress.ROUTED_BY.some((name) => Kernel.named(cut, name) || Kernel.kept(cut, name)?.length !== 0);
 	}
 	
 	/**
@@ -1686,11 +1782,18 @@ export class Wordpress {
 	/**
 	 * Every `[<tag>` in a byte string with its attributes as WordPress reads them (shortcodeAttributes()): an
 	 * occurrence not followed by a word character or a hyphen, its attribute text up to the first `]` less a
-	 * self-closing `/` — read in do_shortcode()'s view of the value (shortcodeView()) and, where it holds markup, in the
-	 * value as written too: a shortcode inside an element's attribute runs there. Every occurrence, an escaped
-	 * `[[tag]]` too: a nested do_shortcode() sees only its content and may run one the whole value shows escaped. An
-	 * attribute text that spans a tag WordPress rewrites first is not read in full; so is the rest past OCCURRENCES_MAX
-	 * occurrences or ATTRIBUTES_MAX bytes of attribute text — the second value says so
+	 * self-closing `/` — read in do_shortcode()'s view of the value and, where it holds markup, in the value as
+	 * written too: a shortcode inside an element's attribute runs there. Every occurrence, an escaped `[[tag]]` too:
+	 * a nested do_shortcode() sees only its content and may run one the whole value shows escaped. An attribute text
+	 * that spans a tag WordPress rewrites first is not read in full; so is the rest past OCCURRENCES_MAX occurrences
+	 * or ATTRIBUTES_MAX bytes of attribute text — the second value says so
+	 *
+	 * The view is the value after do_shortcodes_in_html_tags(): `&#91;` and `&#93;` written `&#091;` and `&#093;`,
+	 * and the brackets inside every HTML element escaped (elementEnd()). So an occurrence inside an element is none
+	 * there, and an attribute text runs on past a `]` inside one (shortcodeClose()). The view is never written out
+	 * whole: the elements are walked once, in step with the occurrences, and only an attribute text is written as
+	 * the view shows it (shortcodeShown()) — a value costs its length, whatever it holds, and no more memory than
+	 * the texts read. `tag` is one shortcodeStep() reads
 	 *
 	 * @returns {[Map<string, string>[], boolean]}
 	 */
@@ -1699,68 +1802,154 @@ export class Wordpress {
 		let cut = false;
 		let budget = Wordpress.ATTRIBUTES_MAX;
 		const open = `[${tag}`;
-		const shown = Wordpress.shortcodeView(value);
-		for (const [view, spans] of value.includes('<') ? [shown, [value, []]] : [shown]) {
-			for (let at = view.indexOf(open); at >= 0; at = view.indexOf(open, at + 1)) {
-				const after = at + open.length;
-				// `[tagx` and `[tag-x` are other tags
-				if (after < view.length && /[A-Za-z0-9_-]/.test(view[after])) {
-					continue;
-				}
-				const close = view.indexOf(']', after);
-				// no `]` after this one: none after a later one either
-				if (close < 0) {
+		// not in the value as written: not in the view either, which adds no bracket and no byte a tag may hold
+		if (value.includes(open) === false) {
+			return [found, cut];
+		}
+		// the two entities as the view writes them: any `&#91;` it holds is a bracket it escaped
+		const text = value.replaceAll('&#91;', '&#091;').replaceAll('&#93;', '&#093;');
+		// the element the walk stands in or before, [from, to): none yet, and both past the end when none is left
+		let from = 0;
+		let to = 0;
+		for (let at = text.indexOf(open); at >= 0; at = text.indexOf(open, at + 1)) {
+			while (to <= at) {
+				from = text.indexOf('<', to);
+				if (from < 0) {
+					from = text.length;
+					to = Infinity;
+					
 					break;
 				}
-				budget -= close - after;
-				if (found.length === Wordpress.OCCURRENCES_MAX || budget < 0) {
-					return [found, true];
-				}
-				// a tag WordPress rewrites before it reads this text: what it reads there is not known
-				cut = cut || spans.some(([from, to]) => from < close && to > after);
-				const end = close > after && view[close - 1] === '/' ? close - 1 : close;
-				found.push(Wordpress.shortcodeAttributes(view.slice(after, end)));
+				to = Wordpress.elementEnd(text, from);
 			}
+			const after = at + open.length;
+			// inside an element the view holds no bracket; `[tagx` and `[tag-x` are other tags
+			if (from < at || (after < text.length && /[A-Za-z0-9_-]/.test(text[after]))) {
+				continue;
+			}
+			const closing = Wordpress.shortcodeClose(text, after, budget);
+			// no `]` outside an element after this one: none after a later one either
+			if (closing === null) {
+				break;
+			}
+			const [close, grown, rewritten] = closing;
+			budget -= close - after + grown;
+			if (found.length === Wordpress.OCCURRENCES_MAX || budget < 0) {
+				return [found, true];
+			}
+			// a tag WordPress rewrites before it reads this text: what it reads there is not known
+			cut = cut || rewritten;
+			const end = close > after && text[close - 1] === '/' ? close - 1 : close;
+			const written = text.slice(after, end);
+			found.push(Wordpress.shortcodeAttributes(grown > 0 ? Wordpress.shortcodeShown(written) : written));
+		}
+		if (value.includes('<') === false) {
+			return [found, cut];
+		}
+		// the value as written: what an element's attribute holds runs there
+		for (let at = value.indexOf(open); at >= 0; at = value.indexOf(open, at + 1)) {
+			const after = at + open.length;
+			if (after < value.length && /[A-Za-z0-9_-]/.test(value[after])) {
+				continue;
+			}
+			const close = value.indexOf(']', after);
+			if (close < 0) {
+				break;
+			}
+			budget -= close - after;
+			if (found.length === Wordpress.OCCURRENCES_MAX || budget < 0) {
+				return [found, true];
+			}
+			const end = close > after && value[close - 1] === '/' ? close - 1 : close;
+			found.push(Wordpress.shortcodeAttributes(value.slice(after, end)));
 		}
 		
 		return [found, cut];
 	}
 	
 	/**
-	 * A value as WordPress's do_shortcode() matches shortcodes in it, after do_shortcodes_in_html_tags(): `&#91;` and
-	 * `&#93;` written `&#091;` and `&#093;`, and the brackets inside every HTML element escaped — an element as
-	 * wp_html_split() cuts one: a comment to its `-->`, a CDATA section to its `]]>`, anything else to its `>`, each to
-	 * the end when unclosed. So a shortcode's attribute text runs on past a `]` inside an element, as WordPress reads it.
-	 * With the view, the spans of the tags WordPress rewrites before it reads it — a tag holding both brackets, whose
-	 * attributes' shortcodes run first and are filtered through kses — as [start, end) offsets in the view
+	 * Where a shortcode's attribute text ends in do_shortcode()'s view of a value: the first `]` at or after `after`
+	 * that no element holds. With it, the bytes the view adds before it — four for each bracket an element holds,
+	 * which it writes as an entity — and whether a tag WordPress rewrites first lies before it: an element, no
+	 * comment and no CDATA section, that holds both brackets, whose attributes' shortcodes run first and are filtered
+	 * through kses. Null when no such `]` follows. `after` stands outside every element. Past `room` bytes of the
+	 * view the two are counted no further: the text is then longer than may be read, and only its end is looked for
 	 *
-	 * @returns {[string, [number, number][]]}
+	 * @returns {?[number, number, boolean]}
 	 */
-	static shortcodeView(value) {
-		const normalized = value.replaceAll('&#91;', '&#091;').replaceAll('&#93;', '&#093;');
-		const through = (end, from) => {
-			const at = normalized.indexOf(end, from);
-			
-			return at < 0 ? normalized.length : at + end.length;
-		};
-		let view = '';
-		const rewritten = [];
-		let at = 0;
-		for (let open = normalized.indexOf('<'); open >= 0 && at < normalized.length; open = normalized.indexOf('<', at)) {
-			const escaped = normalized.startsWith('!--', open + 1) || normalized.startsWith('![CDATA[', open + 1);
-			const close = normalized.startsWith('!--', open + 1) ? through('-->', open + 2)
-				: (normalized.startsWith('![CDATA[', open + 1) ? through(']]>', open + 9) : through('>', open + 1));
-			const element = normalized.slice(open, close);
-			view += normalized.slice(at, open);
-			const start = view.length;
-			view += element.replaceAll('[', '&#91;').replaceAll(']', '&#93;');
-			if (escaped === false && element.includes('[') && element.includes(']')) {
-				rewritten.push([start, view.length]);
+	static shortcodeClose(text, after, room) {
+		// how often a byte stands in a piece: looked for no further than the piece
+		const count = (piece, byte) => {
+			let times = 0;
+			for (let at = piece.indexOf(byte); at >= 0; at = piece.indexOf(byte, at + 1)) {
+				times++;
 			}
-			at = close;
+			
+			return times;
+		};
+		let grown = 0;
+		let rewritten = false;
+		let at = after;
+		let close = text.indexOf(']', at);
+		while (close >= 0) {
+			// the next element before the bracket: looked for no further than the bracket
+			const gap = text.slice(at, close).indexOf('<');
+			if (gap < 0) {
+				return [close, grown, rewritten];
+			}
+			const from = at + gap;
+			const to = Wordpress.elementEnd(text, from);
+			at = to;
+			if (from - after + grown <= room) {
+				const element = text.slice(from, to);
+				const opening = count(element, '[');
+				const closing = count(element, ']');
+				grown += 4 * (opening + closing);
+				rewritten = rewritten || (opening > 0 && closing > 0 && Wordpress.elementRemark(text, from) === false);
+			}
+			// the bracket is the element's: the next one after it
+			close = close < to ? text.indexOf(']', to) : close;
 		}
 		
-		return [view + normalized.slice(at), rewritten];
+		return null;
+	}
+	
+	/**
+	 * A text as do_shortcode()'s view shows it: the brackets inside every element written as `&#91;` and `&#93;`.
+	 * The text starts and ends outside every element
+	 */
+	static shortcodeShown(text) {
+		let shown = '';
+		let at = 0;
+		for (let from = text.indexOf('<'); from >= 0; from = text.indexOf('<', at)) {
+			const to = Wordpress.elementEnd(text, from);
+			shown += text.slice(at, from) + text.slice(from, to).replaceAll('[', '&#91;').replaceAll(']', '&#93;');
+			at = to;
+		}
+		
+		return shown + text.slice(at);
+	}
+	
+	/**
+	 * Where the HTML element that opens at `open` ends, as wp_html_split() cuts one: a comment past its `-->`, a CDATA
+	 * section past its `]]>`, anything else past its `>`, each at the value's end when unclosed
+	 */
+	static elementEnd(value, open) {
+		const through = (end, from) => {
+			const at = value.indexOf(end, from);
+			
+			return at < 0 ? value.length : at + end.length;
+		};
+		if (value.startsWith('!--', open + 1)) {
+			return through('-->', open + 2);
+		}
+		
+		return value.startsWith('![CDATA[', open + 1) ? through(']]>', open + 9) : through('>', open + 1);
+	}
+	
+	/** whether the element that opens at `open` is a comment or a CDATA section: WordPress rewrites neither */
+	static elementRemark(value, open) {
+		return value.startsWith('!--', open + 1) || value.startsWith('![CDATA[', open + 1);
 	}
 	
 	/**

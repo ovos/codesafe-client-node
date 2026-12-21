@@ -3,6 +3,9 @@
  * beside codesafe-client.mjs. The PHP twin is client-php/Shield.php; the two
  * judge the same rules the same way (the conformance corpus in
  * project/application/tests/fixtures/shield-dialect.json runs through both).
+ * Needs Node 16.9 or newer (Object.hasOwn()): Node 15 loads the file and it judges nothing there, Node 14 does not
+ * read its syntax. Its own pull goes by fetch(), which Node has from 18: on an older Node the host hands over `http`.
+ * The question of a hold needs no fetch().
  *
  *   import {Kernel, Store, Consent, koaShield} from './shield.mjs';
  *   import {wordpress} from './shield-wordpress.mjs';  // a host in front of WordPress only
@@ -150,8 +153,12 @@ import {
 	closeSync, constants, fstatSync, linkSync, lstatSync, openSync, readFileSync, readSync, renameSync, unlinkSync,
 	writeSync,
 } from 'node:fs';
+import {AsyncLocalStorage} from 'node:async_hooks';
 import {createHash, createHmac, randomBytes, timingSafeEqual} from 'node:crypto';
-import {isIP, isIPv4, isIPv6} from 'node:net';
+import diagnostics from 'node:diagnostics_channel';
+import {connect as connectClear, isIP, isIPv4, isIPv6} from 'node:net';
+import {connect as connectTls} from 'node:tls';
+import {createContext, runInContext} from 'node:vm';
 
 export const CONTRACT = 1;
 export const DIALECT = 're2-2026';
@@ -1169,6 +1176,7 @@ export class Facts {
 		return {
 			names: (name) => Kernel.named(cut, name),
 			fields: (name) => Kernel.kept(cut, name)?.map(drop) ?? null,
+			complete: cut.complete === true,
 		};
 	}
 	
@@ -1177,6 +1185,11 @@ export class Facts {
 	 * handed over, or what their reader answers. A reader that throws read nothing of a form that is there: no fields,
 	 * and the form cut (formCut), never "no form". What a rule reads is formFields()
 	 */
+	/** whether the host handed the form's fields themselves, which cost nothing to read, and no reader of the body */
+	get formHanded() {
+		return typeof this.#formGiven !== 'function';
+	}
+	
 	get form() {
 		if (this.#formRead === false) {
 			// before the reader runs: a module it asks back reads no fields, never the reader again
@@ -1743,9 +1756,28 @@ export class Facts {
 		return this.#host;
 	}
 	
-	/** a host and port as a host: the port gone (an IPv6 address keeps its brackets), ASCII lower case, no trailing dot */
+	/**
+	 * the bytes trimmed around a host (hostOf()): the blanks PHP's trim() and JavaScript's both take. A NUL, a form feed
+	 * and a no-break space stay part of the host, which then is no host of the site's: each is trimmed by one of the two
+	 * languages alone
+	 */
+	static HOST_BLANKS = ' \t\n\r\x0B';
+	
+	/**
+	 * a host and port as a host: the port gone (an IPv6 address keeps its brackets), ASCII lower case, no trailing dot.
+	 * HOST_BLANKS alone are trimmed around it, the same bytes in both kernels
+	 */
 	static hostOf(hostPort) {
-		let host = String(hostPort).trim();
+		const text = String(hostPort);
+		let from = 0;
+		let to = text.length;
+		while (from < to && Facts.HOST_BLANKS.includes(text[from])) {
+			from++;
+		}
+		while (to > from && Facts.HOST_BLANKS.includes(text[to - 1])) {
+			to--;
+		}
+		let host = text.slice(from, to);
 		// the port: digits alone after the last `:`
 		const colon = host.lastIndexOf(':');
 		if (colon !== -1 && /^[0-9]*$/.test(host.slice(colon + 1))) {
@@ -2383,6 +2415,8 @@ export class Verdict {
 	static TAG_STEPPED = 'stepped';
 	/** a machine's block that held only on the sign-in form's own fields, on a request that signs in: observed */
 	static REASON_SIGN_IN = 'sign_in';
+	/** the reason of a refusal codesafe answered a held request with (Kernel's hold()): no rule stands behind it */
+	static REASON_HOLD = 'hold';
 	
 	/**
 	 * `also`: the other rules the request matched in observe, in the order judged, an observed listed address last;
@@ -5248,14 +5282,14 @@ export class Ruleset {
 	 * UNREAD_MATCH and UNREAD_UPLOAD, WORK_BUDGET, the WordPress module's BATCH_MAX, RAW_CAP and JSON_CAP
 	 */
 	static LIMITS = Object.freeze({unread_match: true, unread_upload: true, work_budget: WORK_BUDGET, batch_max: 1000,
-		raw_cap: RAW_CAP, json_cap: JSON_CAP});
+		raw_cap: RAW_CAP, json_cap: JSON_CAP, hold: false, hold_wait: 1500, hold_minute: 6});
 	/**
 	 * the least a section may set each to: past every honest request's work count under the production rules;
 	 * WordPress's own batch limit (rest_get_max_batch_size()); the PHP twin's FORM_CAP, which every parsed reading
 	 * keeps whole; JSON_UNCOUNTED_MAX, within which any document is decoded
 	 */
 	static LIMIT_FLOORS = Object.freeze({work_budget: 262144, batch_max: 25, raw_cap: 1048576,
-		json_cap: JSON_UNCOUNTED_MAX});
+		json_cap: JSON_UNCOUNTED_MAX, hold_wait: 100, hold_minute: 1});
 	/**
 	 * the browser sessions a record keeps vouched for at most (Kernel's vouch()): past it the one vouched for longest ago
 	 * leaves. Only a vouched session's refusal keeps an offer: the token of a browser session is the host's word, and a
@@ -5389,6 +5423,8 @@ export class Ruleset {
 		}
 		limits.unread_match = section?.unread_match !== false;
 		limits.unread_upload = section?.unread_upload !== false;
+		// on only by the word itself: anything else leaves the site asking nobody
+		limits.hold = section?.hold === true;
 		
 		return limits;
 	}
@@ -5594,8 +5630,11 @@ export class Ruleset {
 	 * is read back with that module, and a rule the pull left out (`dropped`,
 	 * a match rule that would refuse every visitor among them) is left out
 	 * again — a record from before the field asks reachesEverything() of each
-	 * once more. The record itself is kept as it was written (`stored`), as
-	 * the PHP twin keeps it: a 304 writes it back whole
+	 * once more, and so does a record another kernel version wrote (one
+	 * without `limits`): what that kernel left out is not this one's to leave
+	 * out, so every rule it stored is held to this kernel's checks, as the PHP
+	 * twin's regated() holds them. The record itself is kept as it was written
+	 * (`stored`), as the PHP twin keeps it: a 304 writes it back whole
 	 */
 	static fromRecord(record, key, platforms = []) {
 		if (Ruleset.sealHolds(record, key) === false) {
@@ -5611,13 +5650,15 @@ export class Ruleset {
 		// a fetched_at ahead of the clock (the clock ran ahead at the write) reads as now: the pull would skip the record for as long as it lies ahead, and the ceiling would never lift it
 		const fetchedAt = Math.min(record.fetched_at, Math.floor(Store.clock() / 1000));
 		
-		const dropped = Array.isArray(record.dropped) ? record.dropped.filter((id) => Number.isInteger(id)) : null;
+		// a record without `limits` is another kernel version's (1.0.3's): the rules it names left out are judged by this
+		// kernel's own checks at once, not when the next pull comes
+		const own = Object.hasOwn(record, 'limits');
+		const dropped = own && Array.isArray(record.dropped) ? record.dropped.filter((id) => Number.isInteger(id)) : null;
 		const left = new Set(dropped ?? []);
 		const rules = usable ? Ruleset.kept(record.rules.filter((rule) => left.has(rule?.id) === false), platforms, dropped === null) : [];
 		
-		// a record without `limits` is another kernel version's (1.0.3's): it judges as it is, but its digest is not
-		// offered, so the next pull is answered whole and this kernel's checks decide every rule
-		const digest = typeof record.sha256 === 'string' && Object.hasOwn(record, 'limits') ? record.sha256 : '';
+		// another kernel version's digest is not offered, so the next pull is answered whole
+		const digest = typeof record.sha256 === 'string' && own ? record.sha256 : '';
 		// the threats are read only once usable is checked, so an unusable record keeps them too; a record from before the
 		// sign-in lists, the step backs, the skew and the soonest expiry has none of the first three, and its expiries read now
 		return new Ruleset(rules, digest,
@@ -6264,6 +6305,8 @@ export class Store {
 	#keysHad = new Map();
 	#hits = new Map();
 	#once = new Map();
+	/** the hold's marks (#claims()): name => the second it ends */
+	#marks = new Map();
 	#prunedAt = new Map();
 	/** each map's iterator from its oldest entry on (#oldest()) */
 	#fronts = new Map();
@@ -6315,6 +6358,9 @@ export class Store {
 	static LOCK_STALE_MS = 10000;
 	/** what hold() waits on between two asks: nothing ever wakes it, so it sleeps the step */
 	static #pause = new Int32Array(new SharedArrayBuffer(4));
+	
+	/** the claims counted under a name (within()): name => {count, until}, the second its window ends */
+	#within = new Map();
 	
 	constructor(file = '') {
 		this.file = String(file ?? '');
@@ -6810,21 +6856,55 @@ export class Store {
 		return true;
 	}
 	
-	/** how many entries the counter maps hold — {counters, networks, had, once, vouchFailed} */
+	/** how many entries the counter maps hold — {counters, networks, had, once, within, vouchFailed} */
 	sizes() {
 		return {counters: this.#counters.size, networks: this.#networks.size, had: this.#keysHad.size, once: this.#once.size,
-			vouchFailed: this.#vouchFailed.size};
+			within: this.#within.size, vouchFailed: this.#vouchFailed.size};
+	}
+	
+	/**
+	 * The map a claimed name is kept in. The hold's marks (`hold:…`, a fixed few) are kept apart: the report-once names
+	 * are as many as callers make them, their map drops its oldest when it is full, and a mark dropped there would let
+	 * a second question out
+	 */
+	#claims(name) {
+		return name.startsWith('hold:') ? this.#marks : this.#once;
 	}
 	
 	/** true the first time a name is claimed within its ttl — the report-once gate */
 	once(name, ttl, now = Math.floor(Date.now() / 1000)) {
-		const until = this.#once.get(name);
+		const claims = this.#claims(name);
+		const until = claims.get(name);
 		if (until !== undefined && until > now) {
 			return false;
 		}
-		this.#put(this.#once, name, now + Math.max(1, ttl), now);
+		this.#put(claims, name, now + Math.max(1, ttl), now);
 		
 		return true;
+	}
+	
+	/** whether a name claimed by once() is still held */
+	claimed(name, now = Math.floor(Date.now() / 1000)) {
+		const until = this.#claims(name).get(name);
+		
+		return until !== undefined && until > now;
+	}
+	
+	/** a name claimed by once() given back before its ttl */
+	unclaim(name) {
+		this.#claims(name).delete(name);
+	}
+	
+	/**
+	 * Whether one more claim under a name stays within `limit` for its ttl, counted from the first: the cap of a
+	 * report sent a few times a window. A claim past the limit counts on
+	 */
+	within(name, limit, ttl, now = Math.floor(Date.now() / 1000)) {
+		const held = this.#within.get(name);
+		const {count, until} = held !== undefined && held.until > now ? held : {count: 0, until: now + Math.max(1, ttl)};
+		this.#put(this.#within, name, {count: count + 1, until}, now);
+		
+		return count + 1 <= limit;
 	}
 	
 	/** one more hit for a rule in this minute — uncapped */
@@ -6980,7 +7060,7 @@ static DOOR = '/api/v1/shield';
 	 * what this kernel can judge: the door serves only these, and `block` only to a mode-block reader; observe-all: an
 	 * observe never ends judgement; trial: it reads a machine block's `trial` and the payload's `sign_in`
 	 */
-	static KINDS = 'match,rate,threat,vpatch,mode-block,observe-all,trial,limits';
+	static KINDS = 'match,rate,threat,vpatch,mode-block,observe-all,trial,limits,hold';
 	/**
 	 * the Sec-Fetch-Site of a request a page of this site sent: the only one a refusal keeps an offer for (#offered()).
 	 * Never `none` — a link opened from a mail app or typed — and never a request without the header
@@ -7049,6 +7129,22 @@ static DOOR = '/api/v1/shield';
 	static PLATFORM_CORE = 'core';
 	/** the project's ruleset version, one value whatever kinds a kernel reads — what nudge() compares */
 	static HEADER_VERSION = 'X-Shield-Version';
+	/** the response header a host hands the decoy's path in (bait()), in the style of a framework's debug link */
+	static HEADER_BAIT = 'X-Debug-Link';
+	/** what the decoy's word is keyed over (decoyWord()), and how many characters of the digest it is */
+	static DECOY_WORD = 'codesafe-decoy-word-v1';
+	static DECOY_WORD_LENGTH = 16;
+	/** what a bait's suffix is keyed over, before the address and the hour (decoySuffix()) */
+	static DECOY_SUFFIX = 'codesafe-decoy-suffix-v1';
+	/**
+	 * the suffix's length: with the word 23 hex digits. A path segment of 24 or more reads as a token to the senders
+	 * and to codesafe, which store `[redacted]` in its place, and the touch could not be told
+	 */
+	static DECOY_SUFFIX_LENGTH = 7;
+	/** what stands before the decoy's word in a path a host shows, under the host's own folder */
+	static DECOY_FOLDER = '/_debug/';
+	/** the methods whose answer a page cache may keep and hand to another caller: no bait below status 400 */
+	static BAIT_KEPT_METHODS = ['GET', 'HEAD'];
 	static PULL_OFF = 'off';
 	static PULL_SKIPPED = 'skipped';
 	static PULL_LOCKED = 'locked';
@@ -7086,16 +7182,24 @@ static DOOR = '/api/v1/shield';
 	 *   and the host's log names it; sealKey the key the stored record is sealed under, for a layer that holds it without the API key —
 	 *   derived from the API key when not given (sealKey()), which gives '' for none, and a kernel with '' reads no store; callerTold
 	 *   whether the host tells who is signed in (callerTold()), for a kernel that pulls before its middleware is built or for a host's
-	 *   own tick — null says nothing
+	 *   own tick — null says nothing; ask the transport of a held request's question (hold()),
+	 *   (url, headers, body, timeoutMs) => Promise<{status, body}>, fetch when not given; own the patterns a site added to its
+	 *   sender, read when a question is written: () => ({names?: RegExp[], texts?: RegExp[]}), `names` asked of a parameter's
+	 *   name, every match of `texts` gone (Hold.own()) — when not given, what codesafe-client.mjs holds in this process
+	 *   (Hold.OWN_SHARED), none without it
 	 */
 	constructor({url, key, store, http = null, report = null, log = null, interval = Kernel.INTERVAL, ceiling = Kernel.CEILING, timeoutMs = Kernel.TIMEOUT_MS,
-		platforms = [], sealKey = null, callerTold = null}) {
+		platforms = [], sealKey = null, callerTold = null, ask = null, own = null}) {
 		this.callerTold(callerTold);
 		this.url = String(url ?? '').replace(/\/+$/, '');
 		this.key = String(key ?? '');
 		this.sealKey = typeof sealKey === 'string' ? sealKey : Kernel.sealKey(this.key);
 		this.storeTier = store;
 		this.http = http;
+		// the host's transport for a held request's question (hold()); null = fetch
+		this.asker = ask;
+		// the site's own patterns for a question, as the host's sender holds them when asked (Hold.own()); null = none
+		this.owner = own;
 		this.reporter = report;
 		this.logger = log;
 		this.interval = interval;
@@ -7188,6 +7292,596 @@ static DOOR = '/api/v1/shield';
 		const key = String(apiKey ?? '');
 		
 		return key === '' ? '' : createHmac('sha256', key).update('codesafe-shield-seal', 'utf8').digest('hex');
+	}
+	
+	/**
+	 * The project's decoy word: the head of an HMAC under the project's key over a fixed word, in lowercase hex. A path
+	 * that holds it is one the site does not serve, and codesafe's rule for the project watches for it; '' for no key
+	 */
+	static decoyWord(apiKey) {
+		const key = String(apiKey ?? '');
+		const digest = key === '' ? '' : createHmac('sha256', key).update(Kernel.DECOY_WORD, 'utf8').digest('hex');
+		
+		return digest.slice(0, Kernel.DECOY_WORD_LENGTH);
+	}
+	
+	/** the decoy's path as a robots answer disallows it, under the host's own folder; '' for no key */
+	static decoyPath(apiKey) {
+		const word = Kernel.decoyWord(apiKey);
+		
+		return word === '' ? '' : Kernel.DECOY_FOLDER + word;
+	}
+	
+	/**
+	 * What follows the decoy's word in the path handed to the caller at `ip` in the hour of `now` (unix seconds):
+	 * the head of an HMAC under the project's key over the address (decoyAddress()) and the hour, so codesafe can
+	 * tell which caller a path was handed to and nobody without the key can; '' for no key or what is no address
+	 */
+	static decoySuffix(apiKey, ip, now) {
+		const key = String(apiKey ?? '');
+		const address = Kernel.decoyAddress(ip);
+		if (key === '' || address === '') {
+			return '';
+		}
+		const hour = Math.trunc(now / 3600);
+		const message = `${Kernel.DECOY_SUFFIX}\n${address}\n${hour}`;
+		const digest = createHmac('sha256', key).update(message, 'utf8').digest('hex');
+		
+		return digest.slice(0, Kernel.DECOY_SUFFIX_LENGTH);
+	}
+	
+	/**
+	 * An address as the decoy's suffix reads it, in lowercase hex: the 4 bytes of a v4 one, also where it is written
+	 * as a v6 one (`::ffff:`), the first 8 of any other v6 one, its /64; '' for what is no address
+	 */
+	static decoyAddress(ip) {
+		const bytes = Kernel.pack(String(ip ?? '').trim());
+		if (bytes === null) {
+			return '';
+		}
+		const mapped = bytes.length === 16
+			&& bytes[10] === 0xFF
+			&& bytes[11] === 0xFF
+			&& bytes.subarray(0, 10).every((byte) => byte === 0);
+		const read = mapped ? bytes.subarray(12) : bytes.subarray(0, bytes.length === 4 ? 4 : 8);
+		
+		return Buffer.from(read).toString('hex');
+	}
+	
+	/**
+	 * The decoy's path to hand the caller of `facts` in a response header (HEADER_BAIT), under the host's own folder;
+	 * null where none is handed: the consent is not active, the kernel holds no key, the caller is signed in or the
+	 * host cannot tell, the address is none, the answer is a redirect, or it is a GET's or a HEAD's below status 400.
+	 * A cache between the site and its visitors may keep a GET's or a HEAD's answer and hand it to another caller, so
+	 * from 400 on such an answer carries the path every reader gets (decoyPath()), which says nothing of this caller;
+	 * any other method's carries this caller's suffix after it, this hour's alone. `status` is the answer's, null
+	 * while the host does not know it
+	 */
+	bait(facts, consent, status = null, now = null) {
+		if (consent?.active?.() !== true || facts.callerKnown === false || facts.authed) {
+			return null;
+		}
+		const known = Number.isInteger(status);
+		const redirect = known && status >= 300 && status < 400;
+		const at = now ?? Math.floor(Date.now() / 1000);
+		// '' for no key or what is no address: no caller to hand a path to
+		const suffix = redirect ? '' : Kernel.decoySuffix(this.key, facts.ip, at);
+		if (suffix === '') {
+			return null;
+		}
+		if (Kernel.BAIT_KEPT_METHODS.includes(String(facts.method).toUpperCase())) {
+			return known === false || status < 400 ? null : Kernel.decoyPath(this.key);
+		}
+		
+		return Kernel.decoyPath(this.key) + suffix;
+	}
+	
+	/** the host a URL names, as #authorityHost() reads one: a URL with a web scheme, or one that begins with two slashes; '' for anything else */
+	static urlHost(url) {
+		const stripped = Kernel.#unbroken(String(url));
+		let start = 0;
+		let end = stripped.length;
+		while (start < end && stripped.charCodeAt(start) <= 0x20) {
+			start++;
+		}
+		while (end > start && stripped.charCodeAt(end - 1) <= 0x20) {
+			end--;
+		}
+		const found = /^(?:(?:https?|ftp|wss?):[\/\\]*|[\/\\]{2,})([^\/\\?#]+)/i.exec(stripped.slice(start, end));
+		
+		return found === null ? '' : Kernel.#authorityHost(found[1]);
+	}
+	
+	/**
+	 * The marks one value carries, or null for none: `kinds` in Armed's words, the value itself, the host it names
+	 * and the seconds it asks a database to sleep. Only the first Armed.VALUE_BYTES bytes are read. `seen.references`
+	 * is how many character references the request's pass may still decode (markup()); without it a value alone is
+	 * read whole
+	 */
+	static markOf(value, host, seen = null) {
+		const text = value.length > Armed.VALUE_BYTES ? value.slice(0, Armed.VALUE_BYTES) : value;
+		// most values hold none of the bytes a mark is written with
+		if (Armed.MARK_BYTES.test(text) === false) {
+			return null;
+		}
+		const kinds = [];
+		if (/['"]/.test(text) && Armed.SQL_WORD.test(text)) {
+			kinds.push(Armed.MARK_SQL);
+		}
+		const found = Armed.SLEEP.exec(text);
+		const seconds = found === null ? 0 : Number(found[1] ?? found[2]);
+		const asked = seconds >= 1 && seconds <= Armed.SLEEP_MAX ? seconds : 0;
+		if (asked > 0) {
+			kinds.push(Armed.MARK_SLEEP);
+		}
+		if (Armed.CLIMB.test(text)) {
+			kinds.push(Armed.MARK_PATH);
+		}
+		// a wrapper is named with `://`: without one there is none to find
+		if (text.includes('://') && Armed.WRAPPER.test(text)) {
+			kinds.push(Armed.MARK_WRAPPER);
+		}
+		if (Armed.OBJECT.test(text)) {
+			kinds.push(Armed.MARK_OBJECT);
+		}
+		if (Kernel.markup(text, seen)) {
+			kinds.push(Armed.MARK_MARKUP);
+		}
+		const url = Kernel.urlHost(text);
+		const named = url === host ? '' : url;
+		if (named !== '') {
+			kinds.push(Armed.MARK_HOST);
+		}
+		
+		return kinds.length === 0 ? null : {kinds, value, host: named, asked};
+	}
+	
+	/**
+	 * The marks a request's values carry: the string values of the query, the form and a JSON body, a body the
+	 * kernel reads itself only where the request declares at most Armed.BODY_MAX bytes; Armed.VALUES_MAX values and
+	 * Armed.MARKS_MAX marks at most, Armed.VISITS_MAX elements looked at in all, whatever they are, and
+	 * Armed.REFERENCES_MAX character references decoded in all: a request without a mark costs what the caps let the
+	 * pass visit, never what it sends. A form the host handed is a bag the
+	 * engine lists whole before its first key is read, a hundred thousand fields in 20 ms: it is looked at unless
+	 * the request declares more than Armed.FORM_MAX bytes or sends a body of no declared length
+	 * (Transfer-Encoding, or HTTP/2, which needs none and is known by its pseudo-headers), so a listing
+	 * stays under the fields that many bytes can name. Refuses and changes nothing
+	 */
+	static marksOf(facts) {
+		const declared = facts.bodyBytes();
+		const small = declared !== null && declared <= Armed.BODY_MAX;
+		const json = small ? facts.json : null;
+		// a body of no declared length: chunked, or over HTTP/2, whose requests carry pseudo-headers
+		const streamed = facts.headers['transfer-encoding'] !== undefined || facts.headers[':method'] !== undefined;
+		// a handed form goes by the size the request declares; one for a request that names no body at all is looked at
+		const sized = declared === null ? streamed === false : declared <= Armed.FORM_MAX;
+		const handed = facts.formHanded && sized;
+		const bags = {
+			query: facts.query,
+			form: small || handed ? facts.form : {},
+			// a document that is one string is a value without a name
+			json: typeof json === 'string' ? {'': json} : json,
+		};
+		const host = facts.host();
+		const marks = [];
+		const seen = {values: 0, visits: 0, references: Armed.REFERENCES_MAX};
+		for (const [bag, fields] of Object.entries(bags)) {
+			if (typeof fields === 'object' && fields !== null) {
+				Kernel.#marksIn(bag, fields, '', 1, host, marks, seen);
+			}
+		}
+		
+		return marks;
+	}
+	
+	/**
+	 * marksOf() for one bag or a list nested in it: every string value of at least Armed.NEEDLE_MIN bytes, named
+	 * `bag:key.key`, the name kept only in the shape a report may carry (Armed.PARAM), else `?`. `seen.visits` counts
+	 * every element looked at, in every bag of the request, and `seen.references` is how many character
+	 * references the pass may still decode (markup())
+	 */
+	static #marksIn(bag, fields, name, depth, host, marks, seen) {
+		// key by key: a bag of a hundred thousand fields is left at the cap, never listed whole
+		for (const key in fields) {
+			if (Object.hasOwn(fields, key) === false) {
+				continue;
+			}
+			// a number, an empty list or a short string is a visit as a value read is: a body that holds no string ends
+			// the pass at the cap too
+			seen.visits++;
+			if (seen.visits > Armed.VISITS_MAX || seen.values >= Armed.VALUES_MAX || marks.length >= Armed.MARKS_MAX) {
+				return;
+			}
+			const value = fields[key];
+			if (typeof value === 'object' && value !== null) {
+				if (depth < Armed.DEPTH) {
+					Kernel.#marksIn(bag, value, name === '' ? key : `${name}.${key}`, depth + 1, host, marks, seen);
+				}
+				continue;
+			}
+			// a longer value is cut before it is turned into bytes: one character past the bytes read, so the cut splits no
+			// character among them, and the value still counts as too long to be looked for whole
+			const bytes = typeof value === 'string' ? toBytes(value.length > Armed.VALUE_BYTES ? value.slice(0, Armed.VALUE_BYTES + 1) : value) : '';
+			if (bytes.length < Armed.NEEDLE_MIN) {
+				continue;
+			}
+			seen.values++;
+			const mark = Kernel.markOf(bytes, host, seen);
+			if (mark !== null) {
+				// the name is built for a marked value alone
+				const path = name === '' ? key : `${name}.${key}`;
+				marks.push({param: `${bag}:${Armed.PARAM.test(toBytes(path)) ? path : '?'}`, ...mark});
+			}
+		}
+	}
+	
+	/** the ids of the watching rules a verdict holds: the rules that observed the request, a listed address and a rate rule left out, Armed.RULES_MAX at most */
+	static #watching(verdict) {
+		const ids = [];
+		for (const one of [verdict, ...verdict.also]) {
+			const counted = one.isPass() || one.isBlock() || one.isRate();
+			if (counted || one.rule === null || one.rule.kind === Ruleset.KIND_THREAT) {
+				continue;
+			}
+			const id = Number(one.rule.id);
+			if (ids.includes(id) === false) {
+				ids.push(id);
+			}
+		}
+		
+		return ids.slice(0, Armed.RULES_MAX);
+	}
+	
+	/**
+	 * The request armed, after it was judged: an Armed for the host's witnesses to speak to, or null. Armed is a
+	 * request that was not refused, from a caller the host knows is not signed in, that matched a watching rule or
+	 * carries a mark (marksOf()). Null too where nothing could be reported: no active consent, no reporter. Judges
+	 * and refuses nothing; never throws. `started` is when the request began, in milliseconds
+	 */
+	arm(facts, consent, verdict, started = null) {
+		try {
+			const silent = consent?.active?.() !== true || this.reporter === null;
+			if (silent || facts.callerKnown === false || facts.authed || verdict.isBlock()) {
+				return null;
+			}
+			const rules = Kernel.#watching(verdict);
+			const marks = Kernel.marksOf(facts);
+			
+			return rules.length === 0 && marks.length === 0 ? null : new Armed(marks, rules, started ?? Date.now());
+		} catch (error) {
+			this.#log(`arm failed: ${error?.message}`);
+			
+			return null;
+		}
+	}
+	
+	/**
+	 * What the witnesses of an armed request saw, reported once through the host's sender as Armed.KIND. A witness
+	 * goes out once an hour for the same parameters and address and Armed.PER_HOUR times an hour in all, and
+	 * Armed.PER_MINUTE reports a minute leave the process; a witness past its cap is left out, and a request none is
+	 * left of is not reported. Whether a report went out; never throws
+	 */
+	landed(armed, facts, now = Math.floor(Date.now() / 1000)) {
+		if (this.reporter === null || armed.spoke() === false) {
+			return false;
+		}
+		try {
+			for (const witness of armed.witnesses()) {
+				const same = `landed:${createHash('sha256').update(`${facts.ip}|${armed.keyed(witness)}`, 'latin1').digest('hex').slice(0, 24)}`;
+				const hour = `landed:${witness}:${Math.floor(now / Armed.HOUR)}`;
+				// the same sight first, read alone: a repeat spends none of the hour's reports. A sight is kept only once it
+				// has one of them, so the hour holds no more sights than reports, whatever a caller sends
+				const room = this.storeTier.claimed(same, now) === false
+					&& this.storeTier.within(hour, Armed.PER_HOUR, Armed.HOUR, now)
+					&& this.storeTier.once(same, Armed.HOUR, now);
+				if (room === false) {
+					armed.drop(witness);
+				}
+			}
+			if (armed.spoke() === false || this.storeTier.within(`landed:${Math.floor(now / 60)}`, Armed.PER_MINUTE, 60, now) === false) {
+				return false;
+			}
+			this.reporter(Armed.KIND, Armed.MESSAGE, {...armed.extra(), ...Kernel.#requestOf(facts)});
+			
+			return true;
+		} catch (error) {
+			this.#log(`landed failed: ${error?.message}`);
+			
+			return false;
+		}
+	}
+	
+	/**
+	 * Why an armed request would be held before the app runs it: it changes state (Hold.METHODS), and/or its path
+	 * names a PHP script other than the front controller. An empty list: not held
+	 */
+	static holds(facts) {
+		const why = Hold.METHODS.includes(String(facts.method).toUpperCase()) ? [Hold.WHY_METHOD] : [];
+		const script = facts.scriptPath();
+		const name = script.slice(script.lastIndexOf('/') + 1);
+		const named = /\.php$/i.test(name) && name.toLowerCase() !== Hold.FRONT;
+		
+		return named ? [...why, Hold.WHY_SCRIPT] : why;
+	}
+	
+	/**
+	 * An armed request held before the app runs it. Where the ruleset's `hold` is not on, the site does not enforce
+	 * or `refuses` is false, the request is only reported as one that would be held, and null comes back at once.
+	 * Else codesafe is asked: a promise of a refusal or of null comes back, settled after `hold_wait` milliseconds at
+	 * the latest, and only a signed refusal of this very question refuses (Hold.verdictOf()); anything else lets the
+	 * request run, and after a question without a valid answer the process asks nothing for Hold.OFF seconds.
+	 * `hold_minute` requests a minute a process are reported or asked about, one question waits at a time; past
+	 * either the request runs and nothing is said. Never throws, never rejects
+	 */
+	hold(armed, facts, consent, now = Math.floor(Date.now() / 1000), refuses = true) {
+		try {
+			const why = Kernel.holds(facts);
+			if (why.length === 0 || this.reporter === null || consent?.active?.() !== true) {
+				return null;
+			}
+			const limits = facts.limits();
+			const asks = limits.hold === true && consent.blocks?.() === true && refuses === true && this.key !== '' && this.#canAsk();
+			// after a question nobody answered the process keeps quiet; a request that is only reported is not asked about
+			if (asks && this.storeTier.claimed('hold:off', now)) {
+				return null;
+			}
+			// what may be sent is settled before the minute is counted: a request not asked about takes no question's place
+			let own = null;
+			let fault = null;
+			try {
+				own = asks ? this.#ownFor(armed) : null;
+			} catch (error) {
+				fault = String(error?.message);
+			}
+			const counted = `${asks && own === null ? 'hold:unasked:' : 'hold:'}${Math.floor(now / 60)}`;
+			if (this.storeTier.within(counted, limits.hold_minute, 60, now) === false) {
+				return null;
+			}
+			// said within the minute's count: a pattern that fails on every request fills no log
+			if (fault !== null) {
+				this.#log(`hold: a pattern of the site's own failed, nothing is asked: ${fault}`);
+			}
+			const extra = {why, armed: armed.extra().armed, authed: false};
+			const question = own === null ? null : this.#questionOf(armed, facts, why, extra.armed.rules, now, own);
+			// not asked: the hold is off here, no marked value may be sent, or a pattern of the site's own failed
+			if (question === null) {
+				this.reporter(Hold.KIND, Hold.MESSAGE_WOULD, {state: Hold.WOULD, ...extra, ...Kernel.#requestOf(facts)});
+				
+				return null;
+			}
+			const wait = limits.hold_wait;
+			// one question at a time: the mark outlives the wait by a second
+			const alone = Buffer.byteLength(question, 'utf8') <= Hold.QUESTION_MAX
+				&& this.storeTier.once('hold:asking', Math.ceil(wait / 1000) + 1, now);
+			if (alone === false) {
+				return null;
+			}
+			const began = Date.now();
+			
+			return this.#ask(question, wait).then((verdict) => {
+				this.storeTier.unclaim('hold:asking');
+				const waited = Date.now() - began;
+				// the wait is not the app's own time: the time witness reads the request without it
+				armed.waited(waited);
+				const state = {[Hold.REFUSE]: Hold.REFUSED, [Hold.PASS]: Hold.PASSED}[verdict] ?? Hold.FAILED;
+				if (state === Hold.FAILED) {
+					this.storeTier.once('hold:off', Hold.OFF, now);
+				}
+				try {
+					this.reporter(Hold.KIND, Hold.MESSAGE_HELD, {state, ...extra, waited_ms: waited, ...Kernel.#requestOf(facts)});
+				} catch (error) {
+					this.#log(`hold failed: ${error?.message}`);
+				}
+				
+				return state === Hold.REFUSED ? new Verdict(Verdict.BLOCK, null, '', Verdict.REASON_HOLD) : null;
+			});
+		} catch (error) {
+			this.#log(`hold failed: ${error?.message}`);
+			
+			return null;
+		}
+	}
+	
+	/**
+	 * Whether this kernel may put a question: by the host's own transport, or to a console whose URL names TLS. In the
+	 * clear a question leaves for this machine alone (Hold.local()): it carries the project's key and a visitor's value.
+	 * The PHP twin's canAsk() tells by the address a pull kept. Where the environment names a proxy the kernel's own
+	 * transport asks nothing (Hold.proxied()), as the PHP twin: a site that reaches the network through one is not
+	 * connected to past it
+	 */
+	#canAsk() {
+		return typeof this.asker === 'function' || (Hold.proxied() === false && Hold.local(this.url) !== false);
+	}
+	
+	/**
+	 * The site's own patterns as its host holds them now (Hold.own()), for a request that may be asked about. Null where
+	 * it may not: it has marks and none of their values may be sent (Armed's askable()). Throws where what the host
+	 * handed over is no list of patterns, or one of them failed or ran long: nothing is asked then either
+	 */
+	#ownFor(armed) {
+		// anything but a function here is a fault of the host's: the call throws and nothing is asked
+		const given = this.owner ?? globalThis[Hold.OWN_SHARED] ?? (() => ({}));
+		const own = Hold.own(given());
+		const askable = own.names.length === 0 ? armed.askable() : Hold.bounded(() => armed.askable(own.names));
+		
+		return askable ? own : null;
+	}
+	
+	/**
+	 * The question about an armed request, written before the wait begins and within Hold.OWN_MS where the site has
+	 * patterns of its own. Null where one of them failed or ran long: it is then not asked. Never throws
+	 */
+	#questionOf(armed, facts, why, rules, now, own) {
+		try {
+			const write = () => Hold.question(facts, why, {rules, marks: armed.asked(own)}, randomBytes(16).toString('hex'), now, own);
+			
+			return own.names.length + own.texts.length === 0 ? write() : Hold.bounded(write);
+		} catch (error) {
+			this.#log(`hold: a pattern of the site's own failed, nothing is asked: ${error?.message}`);
+			
+			return null;
+		}
+	}
+	
+	/**
+	 * A question put to codesafe and its verdict (Hold.verdictOf()): one POST with the project's key, given up after
+	 * `waitMs` whatever the transport does; null for no valid answer. Never rejects
+	 */
+	async #ask(question, waitMs) {
+		let timer = null;
+		try {
+			const headers = {'X-Codesafe-Key': this.key, 'X-Console-Key': this.key, 'Content-Type': 'application/json', 'Accept': 'application/json'};
+			const post = typeof this.asker === 'function' ? this.asker : Kernel.post;
+			const late = new Promise((resolve) => {
+				timer = setTimeout(() => resolve(null), waitMs);
+			});
+			const response = await Promise.race([Promise.resolve(post(`${this.url}${Hold.DOOR}`, headers, question, waitMs)).catch(() => null), late]);
+			const answer = typeof response?.body === 'string' ? response.body : '';
+			
+			return Hold.verdictOf(Hold.key(this.key), question, Number(response?.status ?? 0), answer);
+		} catch {
+			return null;
+		} finally {
+			clearTimeout(timer);
+		}
+	}
+	
+	/** the connection a question went by, kept for the next: {socket, origin, use}. Nothing outside this class holds it */
+	static #waiting = null;
+	
+	/**
+	 * The default transport of a question: one POST over a socket of the kernel's own, the request written and the answer
+	 * read here (Hold.requestOf(), Hold.answerOf()). In the clear it connects to an address of this machine that the
+	 * kernel names itself (Hold.machine()) and resolves no name; under TLS to the URL's host, the certificate checked
+	 * under that name, and nothing is written before the handshake is accepted. fetch(), a dispatcher, the shared agents
+	 * and http.request are not on its way: an application or a library may have sent each of them through a proxy. No
+	 * redirect is followed. One limit over the whole exchange; never throws, never rejects
+	 */
+	static post(url, headers, body, timeoutMs) {
+		return new Promise((resolve) => {
+			let line = null;
+			let timer = null;
+			const done = (status, answer, keep = false) => {
+				clearTimeout(timer);
+				const used = line;
+				line = null;
+				if (used !== null) {
+					used.use = null;
+					keep ? Kernel.#keep(used) : used.socket.destroy();
+				}
+				resolve({status, body: answer});
+			};
+			try {
+				const target = new URL(url);
+				const way = Hold.wayTo(url);
+				const sent = Hold.requestOf(target, {...headers, 'User-Agent': Kernel.USER_AGENT}, String(body));
+				if (way === null || sent === null) {
+					done(0, '');
+					
+					return;
+				}
+				const origin = `${target.protocol}//${target.host}`;
+				timer = setTimeout(() => done(0, ''), timeoutMs);
+				const attempt = (next, kept) => {
+					let got = Buffer.alloc(0);
+					let reached = kept !== null;
+					const address = {host: way.hosts[next], port: way.port};
+					// node:tls names the server in its greeting only where it is told the name
+					const named = {...address, servername: way.name};
+					const mine = kept ?? Kernel.#lineOf(origin, way.tls ? connectTls(named) : connectClear(address), way.tls);
+					const read = (ended) => {
+						const answer = Hold.answerOf(got, ended);
+						if (answer !== null) {
+							done(answer.status, answer.body, answer.kept);
+						} else if (got.length > Hold.READ_MAX) {
+							done(0, '');
+						}
+					};
+					line = mine;
+					mine.use = {
+						ready: () => {
+							reached = true;
+							mine.socket.write(sent);
+						},
+						data: (piece) => {
+							got = Buffer.concat([got, piece]);
+							read(false);
+						},
+						// an end before any byte of an answer is a connection lost: its close says so
+						end: () => got.length > 0 && read(true),
+						lost: () => {
+							mine.use = null;
+							if (kept !== null && got.length === 0) {
+								// the console closed the kept connection meanwhile: asked once more, on a new one
+								attempt(0, null);
+							} else if (reached === false && next + 1 < way.hosts.length) {
+								// nothing takes a connection at this address of the machine: its next
+								attempt(next + 1, null);
+							} else {
+								done(0, '');
+							}
+						},
+					};
+					if (kept !== null) {
+						mine.socket.write(sent);
+					}
+				};
+				attempt(0, Kernel.#taken(origin));
+			} catch {
+				done(0, '');
+			}
+		});
+	}
+	
+	/**
+	 * A connection of the kernel's own to the console at `origin`. What it says goes to the question using it (`use`);
+	 * while none does, a byte closes it, and so does KEPT_MS of quiet
+	 */
+	static #lineOf(origin, socket, tls) {
+		const line = {socket, origin, use: null};
+		// under TLS the connection is ready once the certificate is accepted, not when the address answers
+		socket.once(tls ? 'secureConnect' : 'connect', () => line.use?.ready());
+		socket.on('data', (piece) => (line.use === null ? socket.destroy() : line.use.data(piece)));
+		socket.on('end', () => line.use?.end());
+		// an error is followed by the close, which says what was lost
+		socket.on('error', () => null);
+		socket.on('close', () => line.use?.lost());
+		socket.on('timeout', () => socket.destroy());
+		
+		return line;
+	}
+	
+	/**
+	 * A connection whose answer ended cleanly waits for the next question: one at most. It keeps no process alive; a
+	 * question using it does, by its limit
+	 */
+	static #keep(line) {
+		Kernel.#waiting?.socket.destroy();
+		Kernel.#waiting = line;
+		line.socket.setTimeout(Hold.KEPT_MS);
+		line.socket.unref();
+	}
+	
+	/** the waiting connection, for a question to the console it leads to; one to another console is closed. Null for none */
+	static #taken(origin) {
+		const line = Kernel.#waiting;
+		Kernel.#waiting = null;
+		if (line === null || line.origin !== origin || line.socket.destroyed) {
+			line?.socket.destroy();
+			
+			return null;
+		}
+		line.socket.setTimeout(0);
+		
+		return line;
+	}
+	
+	/**
+	 * The decoy's path for the app's robots answer, as `Disallow: <path>`: the same for every reader. An app served
+	 * under a folder puts the folder before it; '' while the consent is not active
+	 */
+	decoy(consent) {
+		return consent?.active?.() === true ? Kernel.decoyPath(this.key) : '';
 	}
 	
 	/** the cached ruleset, read once until the next write; null = no store */
@@ -9810,7 +10504,8 @@ static DOOR = '/api/v1/shield';
 	 */
 	static #cutInput(target, facts) {
 		if (target === 'method') {
-			return facts.outer === null && facts.queryCut !== false;
+			// a cut that left no pair unread (a module's `complete`) holds no parameter the app could take its method from
+			return facts.outer === null && facts.queryCut !== false && facts.queryCut.complete !== true;
 		}
 		const cut = (Kernel.#readsQuery(target) && Kernel.#past(facts.queryCut, target))
 			|| (Kernel.#readsForm(target) && Kernel.#past(facts.formUnread, target));
@@ -10803,33 +11498,75 @@ static DOOR = '/api/v1/shield';
 	/**
 	 * Whether a value carries markup, as written or with its character references decoded (numeric ones to
 	 * ASCII, the named ones markup is written with): a tag opener, an on…= handler after a space, a quote or a
-	 * slash, or a javascript:, vbscript: or data: scheme at the start or after a quote, `=` or `(` once control
-	 * characters and spaces are squeezed out, as a browser reads a URL
+	 * slash, or a javascript:, vbscript: or data: scheme at the start or after a quote, `=` or `(` whatever control
+	 * characters and spaces stand between, as a browser reads a URL. A rule's test reads the value whole (no
+	 * `seen`). The sensor's pass hands how many references it may still decode, `seen.references`, and those past
+	 * it stay as written
 	 */
-	static markup(value) {
-		for (const text of [value, Kernel.#referencesDecoded(value)]) {
-			if (/<[a-zA-Z!/?]/.test(text) || /[\x09-\x0d\x20"'`/]on[a-zA-Z]+[\x09-\x0d\x20]*=/i.test(text)) {
-				return true;
-			}
-			if (/(?:^|["'`=(])(?:javascript|vbscript|data):/i.test(text.replace(/[\x00-\x20]+/g, ''))) {
-				return true;
-			}
+	static markup(value, seen = null) {
+		if (Kernel.#marked(value)) {
+			return true;
 		}
+		const [decoded, wrote] = Kernel.#referencesDecoded(value, seen);
 		
-		return false;
+		// markup is written with few characters: where none of them was decoded, the text holds what it held
+		return wrote && Kernel.#marked(decoded);
 	}
 	
-	/** a value with its numeric character references to ASCII decoded, and the named ones markup is written with */
-	static #referencesDecoded(value) {
-		const named = {'&lt;': '<', '&gt;': '>', '&quot;': '"', '&apos;': "'", '&colon;': ':', '&lpar;': '(', '&rpar;': ')', '&tab;': '\t',
-			'&newline;': '\n', '&amp;': '&'};
-		const numeric = value.replace(/&#(?:[xX]0*([0-9a-fA-F]{1,6})|0*([0-9]{1,7}));?/g, (reference, hex, decimal) => {
-			const code = hex !== undefined ? Number.parseInt(hex, 16) : Number.parseInt(decimal, 10);
-			
-			return code < 128 ? String.fromCharCode(code) : reference;
-		});
+	/** markup() for a text as it stands */
+	static #marked(text) {
+		if (/<[a-zA-Z!/?]/.test(text) || /[\x09-\x0d\x20"'`/]on[a-zA-Z]+[\x09-\x0d\x20]*=/i.test(text)) {
+			return true;
+		}
 		
-		return numeric.replace(/&(?:lt|gt|quot|apos|colon|lpar|rpar|tab|newline|amp);/gi, (reference) => named[reference.toLowerCase()]);
+		// a scheme ends in a colon: without one there is none to find
+		return text.includes(':') && Armed.SCHEME.test(text);
+	}
+	
+	/**
+	 * A value with its numeric character references to ASCII decoded, and the named ones markup is written with.
+	 * Without `seen` every one; else as many numeric ones as `seen.references` counts, the rest left as written, and
+	 * the named ones of the value while it counts one more. Returns the text and whether a character markup is
+	 * written with was decoded
+	 */
+	static #referencesDecoded(value, seen = null) {
+		if (value.includes('&') === false || (seen !== null && seen.references < 1)) {
+			return [value, false];
+		}
+		const limit = seen === null ? Infinity : seen.references;
+		const reference = new RegExp(Armed.NUMERIC_REFERENCE, 'g');
+		const pieces = [];
+		let wrote = false;
+		let decoded = 0;
+		let from = 0;
+		// one reference at a time, so the walk ends with what is counted
+		for (let found = reference.exec(value); found !== null && decoded < limit; found = reference.exec(value)) {
+			const character = String.fromCharCode(found[1] !== undefined ? Number.parseInt(found[1], 16) : Number.parseInt(found[2], 10));
+			wrote ||= Armed.MARKUP_CHARACTER.test(character);
+			pieces.push(value.slice(from, found.index), character);
+			from = found.index + found[0].length;
+			decoded++;
+		}
+		const numeric = decoded === 0 ? value : pieces.join('') + value.slice(from);
+		if (seen !== null) {
+			seen.references -= decoded;
+		}
+		if ((seen !== null && seen.references < 1) || Armed.NAMED_REFERENCE.test(numeric) === false) {
+			return [numeric, wrote];
+		}
+		let named = 0;
+		const text = numeric.replace(/&(?:lt|gt|quot|apos|colon|lpar|rpar|tab|newline|amp);/gi, (written) => {
+			const character = Armed.NAMED[written.toLowerCase()];
+			wrote ||= Armed.MARKUP_CHARACTER.test(character);
+			named++;
+			
+			return character;
+		});
+		if (seen !== null) {
+			seen.references -= named;
+		}
+		
+		return [text, wrote];
 	}
 	
 	/**
@@ -12143,11 +12880,18 @@ static DOOR = '/api/v1/shield';
  * handler's status included — with that status and one trace id (the
  * traceparent's, else a new one), or without a status when the visitor left
  * first or REPORT_WAIT_MS passed before an answer began.
+ *
+ * Where the host says who is signed in (`authed`), an answer no page cache keeps carries codesafe's decoy path in the
+ * header X-Debug-Link for a caller who is not (Kernel's bait()): a request that is neither GET nor HEAD, or a status
+ * from 400 on, never a redirect. `folder` is the folder the app is served under, '' at its host's root. The app's
+ * robots answer disallows the same path: `Disallow: ${folder}${kernel.decoy(consent)}`.
  */
 /**
  * What a virtual patch reads off a framework's request: the parsed body as
  * the form (a form) or the JSON document (JSON, as the core and the platform
- * modules given read a type) — never a body kept as bytes or as text, which
+ * modules given read a type, and a document the app's parser took under any
+ * other type that is no form's: the PHP twin reads the input as a document
+ * whatever its type) — never a body kept as bytes or as text, which
  * is no parsed one — the cookies (as a module reads the header, else parsed, or off the header), the
  * uploads' client names (koa-body / formidable, multer)
  */
@@ -12156,6 +12900,9 @@ export function requestBags(contentType, parsed, cookies, cookieHeader, files, p
 	const isObject = parsed !== null && typeof parsed === 'object' && bytesOf(parsed) === null;
 	const isForm = formType(contentType);
 	const isJson = jsonType(contentType, platforms);
+	// a parser set to read every type: what it took is the document; an empty one is what a parser leaves where it read
+	// nothing. Asked of a type that is neither a form's nor JSON alone: it lists every key of the document
+	const isTaken = () => isForm === false && isObject && Object.keys(parsed).length > 0;
 	
 	// a module that says how its app reads a Cookie header reads the header: never the framework's reading of it
 	const reader = platformsOf(platforms).find((one) => typeof one.parseCookies === 'function');
@@ -12163,7 +12910,7 @@ export function requestBags(contentType, parsed, cookies, cookieHeader, files, p
 	
 	return {
 		form: isForm && isObject ? parsed : {},
-		json: isJson && isObject ? parsed : null,
+		json: (isJson && isObject) || isTaken() ? parsed : null,
 		cookies: read !== null && typeof read === 'object' ? read : (cookies !== null && typeof cookies === 'object' ? cookies : parseCookies(cookieHeader)),
 		files: uploadNames(byField(files ?? {})),
 	};
@@ -12570,9 +13317,10 @@ const unhanded = (kernel, headers, handed) => {
  * The verdict an adapter acts on: the host's switches read first — a consent that throws is no consent, and the
  * request is served as if the Shield were not there — then the request's facts built (`build`), then judged
  * (handled()). A throw while building them is a request the kernel could not read: refused where a blocking rule may
- * hold (Kernel's unreadable()); a throw while judging is the kernel's own, served as the judge serves one (a pass)
+ * hold (Kernel's unreadable()); a throw while judging is the kernel's own, served as the judge serves one (a pass).
+ * `seen` takes the facts and the consent the request was judged by
  */
-function verdictOf(kernel, consent, host, build, res, traceparent) {
+function verdictOf(kernel, consent, host, build, res, traceparent, seen = null) {
 	let decided;
 	try {
 		decided = typeof consent === 'function' ? consent(host) : consent;
@@ -12585,6 +13333,11 @@ function verdictOf(kernel, consent, host, build, res, traceparent) {
 	} catch {
 		return kernel?.unreadable?.(decided) ?? null;
 	}
+	if (seen !== null) {
+		// what the adapter hands the decoy's path by, on the way out (baited())
+		seen.facts = facts;
+		seen.consent = decided;
+	}
 	try {
 		return handled(kernel, facts, decided, res, traceparent);
 	} catch {
@@ -12594,15 +13347,185 @@ function verdictOf(kernel, consent, host, build, res, traceparent) {
 }
 
 /**
+ * The decoy's path set as a header of the answer (`set`) where one is handed at `status` (Kernel's bait()): only for a
+ * request the adapter read (`seen`), where the host says who is signed in (`told`) and the answer's head has not gone
+ * out (`sent`). Never throws, also beside a kernel that hands none: the answer goes out as the app made it
+ */
+function baited(kernel, seen, told, folder, status, sent, set) {
+	try {
+		if (told === false || sent || seen.facts === undefined) {
+			return;
+		}
+		const bait = kernel.bait(seen.facts, seen.consent, status);
+		if (bait !== null) {
+			set(Kernel.HEADER_BAIT, String(folder ?? '') + bait);
+		}
+	} catch {
+		// the answer goes out as the app made it
+	}
+}
+
+/** the armed request the running code serves (watched()): what the fetch witness and the app's own witnesses speak to */
+const serving = new AsyncLocalStorage();
+let listening = false;
+
+/**
+ * The armed request the calling code serves, for the witnesses only the app has: a statement it sends
+ * (`armedNow()?.statement(sql)`), a URL it asks for by a client the runtime does not announce (fetched()), a change
+ * of its users or its sign-up (user()). null while nothing is armed
+ */
+export const armedNow = () => serving.getStore() ?? null;
+
+/**
+ * The fetch witness: the runtime's own channels for an outgoing request, node:http's and fetch's, listened to from
+ * the first armed request that names a host. A request made while no armed request is served tells nothing
+ */
+const listen = () => {
+	if (listening) {
+		return;
+	}
+	listening = true;
+	const told = (url) => {
+		try {
+			serving.getStore()?.fetched(url());
+		} catch {
+			// a witness never breaks a fetch
+		}
+	};
+	try {
+		diagnostics.channel('http.client.request.start').subscribe(({request} = {}) => {
+			told(() => `${request?.protocol ?? 'http:'}//${request?.host ?? ''}`);
+		});
+		diagnostics.channel('undici:request:create').subscribe(({request} = {}) => {
+			told(() => String(request?.origin ?? ''));
+		});
+	} catch {
+		// a runtime without the channels: the fetch witness stays silent
+	}
+};
+
+/**
+ * The witnesses of a request the kernel armed, on a response that says when it is done: the answer's writer, where
+ * the content witness can speak, hears each piece and hands it on as it came; when the answer is finished, or the
+ * visitor left, the time is read and what the witnesses saw is reported once (Kernel's landed()), with the status
+ * the site answered. Never throws
+ */
+function witnessed(kernel, armed, facts, res) {
+	const hears = armed.wants(Armed.CONTENT) && typeof res.write === 'function' && typeof res.end === 'function';
+	if (hears) {
+		const {write, end} = res;
+		const hear = (piece) => {
+			try {
+				if (typeof piece === 'string' || piece instanceof Uint8Array) {
+					armed.heard(piece);
+				}
+			} catch {
+				// a witness never breaks the answer
+			}
+		};
+		res.write = function(piece, ...rest) {
+			hear(piece);
+			
+			return write.call(this, piece, ...rest);
+		};
+		res.end = function(piece, ...rest) {
+			hear(piece);
+			
+			return end.call(this, piece, ...rest);
+		};
+	}
+	if (armed.wants(Armed.FETCH)) {
+		listen();
+	}
+	let done = false;
+	const close = () => {
+		if (done) {
+			return;
+		}
+		done = true;
+		const report = kernel.reporter;
+		try {
+			if (hears) {
+				// an answer that names no type is read as a page
+				armed.answered(/html/i.test(String(res.getHeader?.('content-type') ?? 'html')));
+			}
+			armed.took();
+			if (armed.spoke() === false || typeof report !== 'function') {
+				return;
+			}
+			const status = res.headersSent === true ? Number(res.statusCode) : 0;
+			const answered = Number.isInteger(status) && status >= 100 && status <= 599;
+			const traceId = traceOf(facts.headers?.traceparent);
+			// landed() reports synchronously: no other request reports while this sender stands in
+			kernel.reporter = (kind, message, extra) => {
+				const more = {...extra, ...(answered ? {status} : {}), ...(traceId ? {traceId} : {})};
+				Promise.resolve(report(kind, message, more)).catch(() => {});
+			};
+			kernel.landed(armed, facts);
+		} catch {
+			// reporting is best-effort
+		} finally {
+			kernel.reporter = report;
+		}
+	};
+	res.once('finish', close);
+	res.once('close', close);
+}
+
+/**
+ * The rest of the chain (`run`) for a request the adapter judged and did not refuse, watched where the kernel arms
+ * it (Kernel's arm()): only a request the adapter read, of a host that says who is signed in (`told`), on a response
+ * that says when it is done. An armed request's chain runs with its Armed as the serving one (armedNow()); any other
+ * runs as it would without the Shield. Where the kernel holds the request and asks (Kernel's hold()), the chain
+ * waits for the answer and `refuse` ends the request on a refusal. What `run` returns; a throw of the watch's own
+ * serves the request unwatched
+ */
+function watched(kernel, seen, verdict, told, res, run, refuse, fail = null) {
+	let armed = null;
+	let asking = null;
+	try {
+		const judged = told && seen.facts !== undefined && verdict !== null && verdict !== undefined;
+		const able = typeof kernel?.arm === 'function' && typeof res?.once === 'function';
+		armed = judged && able ? kernel.arm(seen.facts, seen.consent, verdict) : null;
+		asking = armed !== null && typeof kernel.hold === 'function' ? kernel.hold(armed, seen.facts, seen.consent) : null;
+	} catch {
+		armed = null;
+		asking = null;
+	}
+	const go = () => {
+		if (armed === null) {
+			return run();
+		}
+		try {
+			witnessed(kernel, armed, seen.facts, res);
+		} catch {
+			return run();
+		}
+		
+		return serving.run(armed, run);
+	};
+	// a question was put: the chain waits for its answer, and only a refusal ends the request here
+	if (asking !== null && typeof asking.then === 'function') {
+		const settled = asking.then((refusal) => (refusal?.isBlock?.() === true ? refuse(refusal) : go()), () => go());
+		
+		// a chain that throws after the wait has no caller left to throw to: the host's own error path takes it
+		return typeof fail === 'function' ? settled.catch(fail) : settled;
+	}
+	
+	return go();
+}
+
+/**
  * Koa: `ip` defaults to the socket's address; `caseless` says the app routes a path without case (koa-router's
  * default, `sensitive: false`), so a vpatch's `path` conditions read it without case whatever their `ci`
  */
 export function koaShield(kernel, {consent, authed = null, session = null, user = null, ip = null, can = null, nonce = null, options = {},
-	caseless = true} = {}) {
+	caseless = true, folder = ''} = {}) {
 	// the pull says whether this host tells who is signed in: without `authed` codesafe serves the threat addresses to count only
 	kernel?.callerTold?.(typeof authed === 'function');
 	
 	return async (ctx, next) => {
+		const seen = {};
 		const verdict = verdictOf(kernel, consent, ctx, () => {
 			const request = ctx.request ?? {};
 			const contentType = asked(() => ctx.get?.('content-type') ?? '', '');
@@ -12650,20 +13573,32 @@ export function koaShield(kernel, {consent, authed = null, session = null, user 
 				// the body as sent, which a module parses as its app does (WordPress's XML-RPC server)
 				raw,
 			});
-		}, ctx.res, asked(() => ctx.get?.('traceparent'), ''));
-		if (verdict?.isBlock()) {
-			ctx.status = verdict.status();
-			ctx.set('X-Shield-Rule', String(verdict.rule?.id ?? 0));
+		}, ctx.res, asked(() => ctx.get?.('traceparent'), ''), seen);
+		let refused = false;
+		const refuse = (refusal) => {
+			refused = true;
+			ctx.status = refusal.status();
+			ctx.set('X-Shield-Rule', String(refusal.rule?.id ?? 0));
 			ctx.set('Cache-Control', 'no-store');
-			if (verdict.status() === 429) {
-				ctx.set('Retry-After', String(Math.max(1, verdict.retryAfter)));
+			if (refusal.status() === 429) {
+				ctx.set('Retry-After', String(Math.max(1, refusal.retryAfter)));
 			}
 			ctx.type = 'text/plain';
-			ctx.body = verdict.status() === 429 ? 'Too Many Requests\n' : 'Forbidden\n';
+			ctx.body = refusal.status() === 429 ? 'Too Many Requests\n' : 'Forbidden\n';
+		};
+		if (verdict?.isBlock()) {
+			refuse(verdict);
 			
 			return;
 		}
-		await next();
+		await watched(kernel, seen, verdict, typeof authed === 'function', ctx.res, next, refuse);
+		// a refusal carries no decoy
+		if (refused) {
+			return;
+		}
+		// koa writes the answer after the whole chain: its status is known here
+		const set = (name, value) => ctx.set(name, value);
+		baited(kernel, seen, typeof authed === 'function', folder, ctx.status, ctx.headerSent === true, set);
 	};
 }
 
@@ -12676,11 +13611,12 @@ export function koaShield(kernel, {consent, authed = null, session = null, user 
  * off). A request's reports wait for `res` to finish, as koaShield's wait for ctx.res
  */
 export function expressShield(kernel, {consent, authed = null, session = null, user = null, ip = null, can = null, nonce = null, options = {},
-	caseless = true} = {}) {
+	caseless = true, folder = ''} = {}) {
 	// the pull says whether this host tells who is signed in: without `authed` codesafe serves the threat addresses to count only
 	kernel?.callerTold?.(typeof authed === 'function');
 	
 	return (req, res, next) => {
+		const seen = {};
 		const verdict = verdictOf(kernel, consent, req, () => {
 			const files = req.files ?? (req.file ? {[req.file.fieldname ?? 'file']: req.file} : {});
 			const contentType = req.headers?.['content-type'] ?? '';
@@ -12727,20 +13663,1052 @@ export function expressShield(kernel, {consent, authed = null, session = null, u
 				// the body as sent, which a module parses as its app does (WordPress's XML-RPC server)
 				raw,
 			});
-		}, res, asked(() => req.headers?.traceparent, ''));
-		if (verdict?.isBlock()) {
-			const limited = verdict.status() === 429;
-			res.statusCode = verdict.status();
-			res.setHeader('X-Shield-Rule', String(verdict.rule?.id ?? 0));
+		}, res, asked(() => req.headers?.traceparent, ''), seen);
+		let refused = false;
+		const refuse = (refusal) => {
+			// before the head is written: a refusal carries no decoy
+			refused = true;
+			const limited = refusal.status() === 429;
+			res.statusCode = refusal.status();
+			res.setHeader('X-Shield-Rule', String(refusal.rule?.id ?? 0));
 			res.setHeader('Cache-Control', 'no-store');
 			res.setHeader('Content-Type', 'text/plain; charset=utf-8');
 			if (limited) {
-				res.setHeader('Retry-After', String(Math.max(1, verdict.retryAfter)));
+				res.setHeader('Retry-After', String(Math.max(1, refusal.retryAfter)));
 			}
 			res.end(limited ? 'Too Many Requests\n' : 'Forbidden\n');
+		};
+		if (verdict?.isBlock()) {
+			refuse(verdict);
 			
 			return;
 		}
-		next?.();
+		const writeHead = res?.writeHead;
+		if (typeof authed === 'function' && seen.facts !== undefined && typeof writeHead === 'function') {
+			let asked = false;
+			// the answer's status is known when its head is written, the one moment a header can still follow it: the
+			// response's own writeHead runs with what it was given, after the decoy's header is set
+			res.writeHead = function(...given) {
+				if (asked === false && refused === false) {
+					asked = true;
+					const status = Number.isInteger(given[0]) ? given[0] : res.statusCode;
+					const set = (name, value) => res.setHeader(name, value);
+					baited(kernel, seen, true, folder, status, res.headersSent === true, set);
+				}
+				
+				return writeHead.apply(this, given);
+			};
+		}
+		watched(kernel, seen, verdict, typeof authed === 'function', res, () => next?.(), refuse, (error) => next?.(error));
 	};
+}
+
+/**
+ * A request the kernel let pass and armed (Kernel's arm()): the marks its values carried and the watching rules it
+ * matched, and what the host then saw the app do with it. A witness only watches: nothing here changes a statement,
+ * a fetch or an answer. The values are kept to compare with, never reported (extra()). Values, statements and
+ * answers are read as bytes, a character a byte
+ */
+export class Armed {
+	/** the kind a landed request is reported under */
+	static KIND = 'shield_landed';
+	static MESSAGE = 'shield saw an armed request land';
+	static DATABASE = 'database';
+	static FETCH = 'fetch';
+	static USERS = 'users';
+	static CONTENT = 'content';
+	static TIME = 'time';
+	/** the witnesses, in the order a report names them */
+	static WITNESSES = [Armed.DATABASE, Armed.FETCH, Armed.USERS, Armed.CONTENT, Armed.TIME];
+	static MARK_SQL = 'sql';
+	static MARK_SLEEP = 'sleep';
+	static MARK_PATH = 'path';
+	static MARK_WRAPPER = 'wrapper';
+	static MARK_OBJECT = 'object';
+	static MARK_MARKUP = 'markup';
+	static MARK_HOST = 'host';
+	/** what the users witness may say */
+	static ADMIN_CREATED = 'admin_created';
+	static ROLE_RAISED = 'role_raised';
+	static REGISTRATION_OPENED = 'registration_opened';
+	static DEFAULT_ROLE_RAISED = 'default_role_raised';
+	static USER_WORDS = [Armed.ADMIN_CREATED, Armed.ROLE_RAISED, Armed.REGISTRATION_OPENED, Armed.DEFAULT_ROLE_RAISED];
+	static SAW_PASSWD = 'passwd';
+	static SAW_SQL_ERROR = 'sql_error';
+	static SAW_SECRETS = 'secrets';
+	static SAW_ECHO = 'echo';
+	/** the string values of one request that are looked at for marks, and the bytes of one value */
+	static VALUES_MAX = 64;
+	static VALUE_BYTES = 2048;
+	/**
+	 * The character references one request's pass decodes, over all its values: past them a value is read as
+	 * written, so the pass costs no more for a body made of references
+	 */
+	static REFERENCES_MAX = 1024;
+	/** a numeric character reference to an ASCII character, decimal or hexadecimal; one to any other character is none */
+	static NUMERIC_REFERENCE = /&#(?:[xX]0*([0-7]?[0-9a-fA-F])(?![0-9a-fA-F])|0*(1[01][0-9]|12[0-7]|[0-9]{1,2})(?![0-9]));?/;
+	/** every character the patterns of markup can match: a text that gained none of them holds what it held */
+	static MARKUP_CHARACTER = /[\x00-\x20!"'(/:<=?`A-Za-z]/;
+	/**
+	 * A javascript:, vbscript: or data: scheme at the start or after a quote, `=` or `(`, control characters and
+	 * spaces between its letters passed over as a browser does
+	 */
+	static SCHEME = /(?:^|["'`=(])[\x00-\x20]*(?:j[\x00-\x20]*a[\x00-\x20]*v[\x00-\x20]*a[\x00-\x20]*s[\x00-\x20]*c[\x00-\x20]*r[\x00-\x20]*i[\x00-\x20]*p[\x00-\x20]*t|v[\x00-\x20]*b[\x00-\x20]*s[\x00-\x20]*c[\x00-\x20]*r[\x00-\x20]*i[\x00-\x20]*p[\x00-\x20]*t|d[\x00-\x20]*a[\x00-\x20]*t[\x00-\x20]*a)[\x00-\x20]*:/i;
+	/** a named character reference markup is written with, and what each stands for */
+	static NAMED_REFERENCE = /&(?:lt|gt|quot|apos|colon|lpar|rpar|tab|newline|amp);/i;
+	static NAMED = {'&lt;': '<', '&gt;': '>', '&quot;': '"', '&apos;': "'", '&colon;': ':', '&lpar;': '(', '&rpar;': ')', '&tab;': '\t',
+		'&newline;': '\n', '&amp;': '&'};
+	/** the elements of one request's bags that are looked at in all, a string or not */
+	static VISITS_MAX = 512;
+	/** how deep a nested bag is walked */
+	static DEPTH = 4;
+	static MARKS_MAX = 8;
+	static SIGNS_MAX = 4;
+	static RULES_MAX = 4;
+	/**
+	 * the declared body size up to which a body the kernel reads itself, and a JSON document, is looked at: the PHP twin
+	 * decodes such a body where no rule did, and a decode costs by the byte whatever the body holds
+	 */
+	static BODY_MAX = 4096;
+	/**
+	 * the declared body size up to which a form the host handed is looked at: its fields are parsed already, and the
+	 * engine lists a bag's keys whole before the first is read, so the size bounds what a listing costs
+	 */
+	static FORM_MAX = 65536;
+	/** the shortest and the longest value looked for in a statement */
+	static NEEDLE_MIN = 3;
+	static NEEDLE_MAX = 512;
+	/** the bytes of one statement that are looked at, and the places of one value in it that are read */
+	static STATEMENT_MAX = 65536;
+	static PLACES_MAX = 8;
+	/** the bytes of an answer that are kept to look at */
+	static ANSWER_MAX = 262144;
+	/** the marks the content witness can speak for */
+	static CONTENT_MARKS = [Armed.MARK_PATH, Armed.MARK_WRAPPER, Armed.MARK_SQL, Armed.MARK_SLEEP, Armed.MARK_MARKUP];
+	/** the shortest markup whose return in the answer counts */
+	static ECHO_MIN = 8;
+	/** the longest sleep a payload may ask for and still be a mark */
+	static SLEEP_MAX = 30;
+	/** the hour a witness is reported once in for the same parameters and address, and five times in all */
+	static HOUR = 3600;
+	static PER_HOUR = 5;
+	static PER_MINUTE = 20;
+	/** a parameter's name as a report may carry it */
+	static PARAM = /^[A-Za-z0-9_.\[\]-]{1,64}$/;
+	/** a value that can carry no mark holds none of these bytes */
+	static MARK_BYTES = /['"<:(=&\/\\]/;
+	static SQL_WORD = /(?<![A-Za-z0-9_])(?:select|union|insert|update|delete|drop|or|and|having|where|from|order|group|like|into|sleep|benchmark|waitfor|exec)(?![A-Za-z0-9_])/i;
+	static SLEEP = /(?<![A-Za-z0-9_])(?:pg_)?sleep[\x09-\x0d\x20]*\([\x09-\x0d\x20]*([0-9]{1,2})[\x09-\x0d\x20]*\)|waitfor[\x09-\x0d\x20]+delay[\x09-\x0d\x20]+['"]0{1,2}:0{1,2}:([0-9]{1,2})['"]/i;
+	static CLIMB = /(?:^|[\/\\])\.\.[\/\\]/;
+	static WRAPPER = /(?<![A-Za-z0-9])(?:php|phar|expect|zip|glob|file|zlib|data|compress\.zlib|compress\.bzip2|ogg|rar|ssh2\.[a-z]{2,8}):\/\//i;
+	static OBJECT = /(?:^|[;{|])[OC]:\+?[0-9]{1,9}:"/;
+	static PASSWD = /root:[^:\n]{0,64}:0:0:/;
+	static SQL_ERROR = /You have an error in your SQL syntax|SQLSTATE\[[0-9A-Z]{5}\]|WordPress database error|mysqli?_[a-z_]{3,32}\(\)|PG::[A-Z][A-Za-z]{2,40}Error|ORA-[0-9]{5}|unterminated quoted string|Unclosed quotation mark|SQLITE_ERROR|near "[^"\n]{1,40}": syntax error/;
+	static SECRET_NAMES = /DB_(?:USER|HOST)/;
+	#marks;
+	#rules;
+	#started;
+	/** what each witness that spoke saw */
+	#signs = new Map();
+	/** the answer's first bytes as the host handed them (heard()) */
+	#answer = '';
+	
+	/** `marks` as Kernel.marksOf() gives them, `rules` the watching rules the request matched, `started` when it began, in milliseconds */
+	constructor(marks, rules, started) {
+		this.#marks = marks;
+		this.#rules = rules;
+		this.#started = started;
+	}
+	
+	/** a text or a buffer as bytes, a character a byte */
+	static #bytes(given) {
+		return given instanceof Uint8Array ? Buffer.from(given.buffer, given.byteOffset, given.byteLength).toString('latin1') : toBytes(given);
+	}
+	
+	/** whether a mark of one of these kinds was carried */
+	#carries(...kinds) {
+		return this.#marks.some((mark) => mark.kinds.some((kind) => kinds.includes(kind)));
+	}
+	
+	/** whether a witness can speak for this request at all: a host watches only what is wanted */
+	wants(witness) {
+		switch (witness) {
+			case Armed.DATABASE:
+				return this.#carries(Armed.MARK_SQL);
+			case Armed.FETCH:
+				return this.#carries(Armed.MARK_HOST);
+			case Armed.USERS:
+				return true;
+			case Armed.CONTENT:
+				return this.#carries(...Armed.CONTENT_MARKS);
+			case Armed.TIME:
+				return this.#carries(Armed.MARK_SLEEP);
+			default:
+				return false;
+		}
+	}
+	
+	/** one more word for a witness, each once, SIGNS_MAX at most */
+	#say(witness, word) {
+		const said = this.#signs.get(witness) ?? [];
+		if (said.includes(word) === false && said.length < Armed.SIGNS_MAX) {
+			this.#signs.set(witness, [...said, word]);
+		}
+	}
+	
+	/**
+	 * The database witness: a statement the app runs. It speaks where a value that carried a quote stands in the
+	 * statement as it was sent and that quote opens or closes a string there (quoted()): an escaped value does not
+	 */
+	statement(sql) {
+		const whole = Armed.#bytes(sql);
+		const text = whole.length > Armed.STATEMENT_MAX ? whole.slice(0, Armed.STATEMENT_MAX) : whole;
+		for (const mark of this.#marks) {
+			const {value} = mark;
+			const sized = value.length >= Armed.NEEDLE_MIN && value.length <= Armed.NEEDLE_MAX;
+			if (sized === false || mark.kinds.includes(Armed.MARK_SQL) === false) {
+				continue;
+			}
+			const quote = value.search(/['"]/);
+			let from = 0;
+			for (let place = 0; place < Armed.PLACES_MAX; place++) {
+				const at = text.indexOf(value, from);
+				if (at === -1) {
+					break;
+				}
+				if (Armed.quoted(text, at + quote)) {
+					this.#say(Armed.DATABASE, mark.param);
+					break;
+				}
+				from = at + 1;
+			}
+		}
+	}
+	
+	/**
+	 * Whether the quote at `at` of a statement is the statement's own: it opens a string, or closes the one it stands
+	 * in. A quote after a backslash, one of a doubled pair and one inside a string of another quote are the string's
+	 * content. Backticks open and close a name and take no backslash; comments are not read
+	 */
+	static quoted(sql, at) {
+		if (at < 0 || at >= sql.length) {
+			return false;
+		}
+		let inside = '';
+		let i = 0;
+		while (i < at) {
+			const byte = sql[i];
+			if (inside === '') {
+				inside = byte === '\'' || byte === '"' || byte === '`' ? byte : '';
+				i++;
+				continue;
+			}
+			// the byte after a backslash, and the second quote of a doubled pair, are content
+			const pair = (byte === '\\' && inside !== '`') || (byte === inside && sql[i + 1] === inside);
+			if (pair === false && byte === inside) {
+				inside = '';
+			}
+			i += pair ? 2 : 1;
+		}
+		// stepped over: the quote was escaped or doubled
+		if (i !== at) {
+			return false;
+		}
+		
+		return inside === '' || (inside === sql[at] && sql[at + 1] !== inside);
+	}
+	
+	/** the fetch witness: a URL the app asks for. It speaks where its host is one the request itself named */
+	fetched(url) {
+		const host = Kernel.urlHost(toBytes(url));
+		for (const mark of this.#marks) {
+			if (host !== '' && mark.host === host) {
+				this.#say(Armed.FETCH, mark.param);
+			}
+		}
+	}
+	
+	/** the users witness: what the app changed of its users or its sign-up while it served this request */
+	user(word) {
+		if (Armed.USER_WORDS.includes(word)) {
+			this.#say(Armed.USERS, word);
+		}
+	}
+	
+	/** a piece of the answer as it goes out, kept up to ANSWER_MAX bytes for answered() */
+	heard(given) {
+		const room = Armed.ANSWER_MAX - this.#answer.length;
+		if (room <= 0 || given === undefined || given === null) {
+			return;
+		}
+		const bytes = Armed.#bytes(given);
+		this.#answer += bytes.length > room ? bytes.slice(0, room) : bytes;
+	}
+	
+	/**
+	 * The content witness, over what heard() kept and `bytes` after it: the lines of a password file or the
+	 * configuration's secret names on a request that carried a path climb or a stream wrapper, a database error's
+	 * text on one that carried SQL, and on an HTML answer the request's own markup come back as it was sent
+	 */
+	answered(html, bytes = '') {
+		this.heard(bytes);
+		const answer = this.#answer;
+		if (answer === '') {
+			return;
+		}
+		if (this.#carries(Armed.MARK_PATH, Armed.MARK_WRAPPER)) {
+			if (Armed.PASSWD.test(answer)) {
+				this.#say(Armed.CONTENT, Armed.SAW_PASSWD);
+			}
+			if (answer.includes('DB_PASSWORD') && Armed.SECRET_NAMES.test(answer)) {
+				this.#say(Armed.CONTENT, Armed.SAW_SECRETS);
+			}
+		}
+		if (this.#carries(Armed.MARK_SQL, Armed.MARK_SLEEP) && Armed.SQL_ERROR.test(answer)) {
+			this.#say(Armed.CONTENT, Armed.SAW_SQL_ERROR);
+		}
+		for (const mark of html === true ? this.#marks : []) {
+			const whole = mark.value.length >= Armed.ECHO_MIN && mark.value.length <= Armed.VALUE_BYTES;
+			if (whole && mark.kinds.includes(Armed.MARK_MARKUP) && answer.includes(mark.value)) {
+				this.#say(Armed.CONTENT, Armed.SAW_ECHO);
+			}
+		}
+	}
+	
+	/**
+	 * The time witness: the request took `ms` milliseconds, or what passed since it began. It speaks where a value
+	 * asked the database to sleep and the request took at least that long
+	 */
+	took(ms = null) {
+		let asked = 0;
+		for (const mark of this.#marks) {
+			asked = mark.asked > 0 && (asked === 0 || mark.asked < asked) ? mark.asked : asked;
+		}
+		const spent = ms ?? Math.floor(Date.now() - this.#started);
+		if (asked > 0 && spent >= asked * 1000) {
+			this.#signs.set(Armed.TIME, {asked, took_ms: spent});
+		}
+	}
+	
+	/** a wait that was not the site's own work (Kernel's hold()), taken off the time the request took */
+	waited(ms) {
+		this.#started += Math.max(0, ms);
+	}
+	
+	/**
+	 * The marks as a held request's question names them: the parameter, the kinds and the value as a question carries
+	 * it (Hold.valued()) — no value for a parameter whose name is not a plain one or is a credential's
+	 * (Hold.withheld()). `own`, the site's own patterns (Hold.own())
+	 */
+	asked(own = Hold.OWN_NONE) {
+		return this.#marks.map((mark) => {
+			const name = mark.param.slice(mark.param.indexOf(':') + 1);
+			const shown = name !== '?' && Hold.withheld(name, own.names) === false;
+			
+			return {param: mark.param, kinds: mark.kinds, ...(shown ? {value: Hold.valued(mark.value, own.texts)} : {})};
+		});
+	}
+	
+	/**
+	 * Whether a question about this request has something to judge: it has no mark, or a mark whose value may be sent
+	 * (asked()). `names`, the site's own patterns for a name (Hold.own())
+	 */
+	askable(names = []) {
+		return this.#marks.length === 0 || this.#marks.some((mark) => {
+			const name = mark.param.slice(mark.param.indexOf(':') + 1);
+			
+			return name !== '?' && Hold.withheld(name, names) === false;
+		});
+	}
+	
+	spoke() {
+		return this.#signs.size > 0;
+	}
+	
+	/** the witnesses that spoke, in WITNESSES' order */
+	witnesses() {
+		return Armed.WITNESSES.filter((witness) => this.#signs.has(witness));
+	}
+	
+	/** a witness taken back: the caps let its report through no more (Kernel's landed()) */
+	drop(witness) {
+		this.#signs.delete(witness);
+	}
+	
+	/** what a witness's hourly gate is keyed by beside the address: the parameters it named, or every marked parameter and the words it said */
+	keyed(witness) {
+		const said = this.#signs.get(witness) ?? [];
+		const names = witness === Armed.DATABASE || witness === Armed.FETCH;
+		const params = names ? [] : this.#marks.map((mark) => mark.param);
+		const words = witness === Armed.TIME ? [] : said;
+		
+		return `${witness}|${[...params, ...words].join(',')}`;
+	}
+	
+	/**
+	 * What the report says beside its message: the witnesses and their signs, the rules and the marks that armed
+	 * the request, and that the caller was not signed in. A parameter's name and closed words only: no value, no
+	 * statement, no answer
+	 */
+	extra() {
+		const signs = {};
+		for (const witness of this.witnesses()) {
+			signs[witness] = this.#signs.get(witness);
+		}
+		
+		return {
+			witnesses: this.witnesses(),
+			signs,
+			armed: {rules: this.#rules, marks: this.#marks.map((mark) => ({param: mark.param, kinds: mark.kinds}))},
+			authed: false,
+		};
+	}
+}
+
+/**
+ * Hold and ask: the words, the caps and the signature of the question a kernel puts to codesafe about an armed
+ * request before the app runs it (Kernel's hold()). The answer holds for the bytes of one question alone
+ */
+export class Hold {
+	/** the report's kind */
+	static KIND = 'shield_hold';
+	/** the report's message where nothing was asked, and where a question went out */
+	static MESSAGE_WOULD = 'shield would hold a request';
+	static MESSAGE_HELD = 'shield held a request';
+	/** the states a report names: not asked, asked and refused, asked and passed, asked without a valid answer */
+	static WOULD = 'would';
+	static REFUSED = 'refused';
+	static PASSED = 'passed';
+	static FAILED = 'failed';
+	/** why a request would be held: it changes state, its path names a script of its own */
+	static WHY_METHOD = 'method';
+	static WHY_SCRIPT = 'script';
+	/** the methods that change state */
+	static METHODS = Object.freeze(['POST', 'PUT', 'PATCH', 'DELETE']);
+	/** the script every route of a site runs through: a request to it names no script of its own */
+	static FRONT = 'index.php';
+	/** the door's path for the question, under the instance's URL */
+	static DOOR = '/api/v1/shield/hold';
+	/** what the answer's key is derived from the project's key with */
+	static KEY_LABEL = 'codesafe-shield-hold-v1';
+	/** the question's format */
+	static VERSION = 1;
+	/** the two verdicts an answer may hold */
+	static REFUSE = 'refuse';
+	static PASS = 'pass';
+	/** the seconds a process asks nothing after a question that got no valid answer */
+	static OFF = 60;
+	/** the environment's names for a proxy, as curl and Node read them */
+	static PROXY_NAMES = ['http_proxy', 'HTTP_PROXY', 'https_proxy', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY'];
+	
+	/** whether the environment names a proxy, whether or not this Node was started to go through it */
+	static proxied(environment = globalThis.process?.env ?? {}) {
+		return Hold.PROXY_NAMES.some((name) => String(environment[name] ?? '') !== '');
+	}
+	
+	/**
+	 * The addresses of this machine a URL's host stands for, in the order a connection is tried: `localhost` is
+	 * 127.0.0.1 and then `::1`, an address in 127.0.0.0/8 or `::1` is itself. None for any other host: the kernel
+	 * asks no resolver what a name is
+	 */
+	static machine(host) {
+		const name = String(host).toLowerCase();
+		if (name === 'localhost') {
+			return ['127.0.0.1', '::1'];
+		}
+		if (name === '[::1]') {
+			return ['::1'];
+		}
+		
+		return /^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(name) ? [name] : [];
+	}
+	
+	/**
+	 * For a console URL that names no TLS: whether its host is this machine's own, written as `localhost`, an address
+	 * in 127.0.0.0/8 or `::1`. Null for a URL that names TLS, false too for what is no URL
+	 */
+	static local(url) {
+		let parts = null;
+		try {
+			parts = new URL(String(url));
+		} catch {
+			return false;
+		}
+		if (parts.protocol !== 'http:') {
+			return parts.protocol === 'https:' ? null : false;
+		}
+		
+		return Hold.machine(parts.hostname).length > 0;
+	}
+	
+	/**
+	 * Where a question to the console at `url` connects: {tls, port, hosts, name}. Under TLS the URL's host, by its
+	 * name; in the clear the addresses of this machine its host stands for (machine()). `name` is what the TLS greeting
+	 * calls the console, for a server of several names to pick its certificate by: the host, or null where the host is
+	 * an address, which is no name there. Null where nothing may be sent: what is no URL, another scheme, http:// to
+	 * another host
+	 */
+	static wayTo(url) {
+		let parts = null;
+		try {
+			parts = new URL(String(url));
+		} catch {
+			return null;
+		}
+		const tls = parts.protocol === 'https:';
+		const clear = parts.protocol === 'http:' ? Hold.machine(parts.hostname) : [];
+		const hosts = tls ? [parts.hostname.replace(/^\[|\]$/g, '')] : clear;
+		
+		if (hosts.length === 0) {
+			return null;
+		}
+		
+		return {tls, port: Number(parts.port) || (tls ? 443 : 80), hosts, name: isIP(hosts[0]) === 0 ? hosts[0] : null};
+	}
+	
+	/**
+	 * The question as the bytes of one HTTP/1.1 request to `target`, a URL. Null where a header cannot be written as
+	 * one line: nothing is sent then
+	 */
+	static requestOf(target, headers, body) {
+		const sent = Buffer.from(body);
+		const lines = [`POST ${target.pathname}${target.search} HTTP/1.1`, `Host: ${target.host}`];
+		for (const [name, value] of Object.entries({...headers, 'Content-Length': sent.length})) {
+			if (/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name) === false || /^[\t\x20-\x7e\x80-\xff]*$/.test(String(value)) === false) {
+				return null;
+			}
+			lines.push(`${name}: ${value}`);
+		}
+		
+		return Buffer.concat([Buffer.from(`${lines.join('\r\n')}\r\n\r\n`, 'latin1'), sent]);
+	}
+	
+	/**
+	 * The door's answer in the bytes a connection gave so far: {status, body, kept}. Interim answers (1xx) are passed
+	 * over. A status other than 200 is said at once, without a body. The body of a 200 ends where its length says,
+	 * after its last chunk, or with the connection where neither is stated; past ANSWER_MAX bytes it is '' and no more
+	 * is read. `kept`: the connection can carry another question (HTTP/1.1, a stated end, nothing after it, not said
+	 * to close). Null while the answer is not whole and the connection has not `ended`; status 0 for what is no whole
+	 * answer
+	 */
+	static answerOf(bytes, ended) {
+		const none = {status: 0, body: '', kept: false};
+		const long = {status: 200, body: '', kept: false};
+		const wait = ended ? none : null;
+		let at = 0;
+		let head = [];
+		do {
+			const end = bytes.indexOf('\r\n\r\n', at);
+			if (end < 0) {
+				return wait;
+			}
+			head = bytes.toString('latin1', at, end).split('\r\n');
+			at = end + 4;
+		} while (/^HTTP\/1\.[01] 1\d\d(?: |$)/.test(head[0]));
+		const first = /^HTTP\/1\.([01]) (\d{3})(?: |$)/.exec(head[0]);
+		if (first === null) {
+			return none;
+		}
+		if (first[2] !== '200') {
+			return {status: Number(first[2]), body: '', kept: false};
+		}
+		const said = new Map();
+		for (const field of head.slice(1)) {
+			const colon = field.indexOf(':');
+			if (colon < 1) {
+				return none;
+			}
+			said.set(field.slice(0, colon).toLowerCase(), field.slice(colon + 1).trim().toLowerCase());
+		}
+		const persists = first[1] === '1' && said.get('connection') !== 'close';
+		const whole = (body, end) => ({status: 200, body: new TextDecoder().decode(body), kept: persists && end === bytes.length});
+		if (said.get('transfer-encoding') === 'chunked') {
+			const pieces = [];
+			let length = 0;
+			for (;;) {
+				const stop = bytes.indexOf('\r\n', at);
+				if (stop < 0) {
+					return wait;
+				}
+				// a chunk's size in hex; what follows a `;` is an extension, read by nobody
+				const size = /^([0-9a-f]{1,8})[ \t]*(?:;.*)?$/i.exec(bytes.toString('latin1', at, stop));
+				if (size === null) {
+					return none;
+				}
+				const bytesOf = parseInt(size[1], 16);
+				at = stop + 2;
+				if (bytesOf === 0) {
+					break;
+				}
+				length += bytesOf;
+				if (length > Hold.ANSWER_MAX) {
+					return long;
+				}
+				if (bytes.length < at + bytesOf + 2) {
+					return wait;
+				}
+				if (bytes[at + bytesOf] !== 13 || bytes[at + bytesOf + 1] !== 10) {
+					return none;
+				}
+				pieces.push(bytes.subarray(at, at + bytesOf));
+				at += bytesOf + 2;
+			}
+			// after the last chunk: trailer lines, up to an empty one
+			for (;;) {
+				const stop = bytes.indexOf('\r\n', at);
+				if (stop < 0) {
+					return wait;
+				}
+				const empty = stop === at;
+				at = stop + 2;
+				if (empty) {
+					return whole(Buffer.concat(pieces), at);
+				}
+			}
+		}
+		if (said.has('content-length') && said.has('transfer-encoding') === false) {
+			if (/^\d{1,9}$/.test(said.get('content-length')) === false) {
+				return none;
+			}
+			const length = Number(said.get('content-length'));
+			if (length > Hold.ANSWER_MAX) {
+				return long;
+			}
+			
+			return bytes.length < at + length ? wait : whole(bytes.subarray(at, at + length), at + length);
+		}
+		if (bytes.length - at > Hold.ANSWER_MAX) {
+			return long;
+		}
+		
+		return ended ? {status: 200, body: new TextDecoder().decode(bytes.subarray(at)), kept: false} : null;
+	}
+	/** the bytes of a question at most; of its URI, user agent, method and each value */
+	static QUESTION_MAX = 16384;
+	static URI_MAX = 2048;
+	static UA_MAX = 512;
+	static METHOD_MAX = 16;
+	static VALUE_MAX = 200;
+	/** the bytes of an answer at most: a longer one is no answer */
+	static ANSWER_MAX = 4096;
+	/** the bytes read of one answer at most, its head and its framing with it */
+	static READ_MAX = 65536;
+	/** the milliseconds a quiet connection is kept for the next question */
+	static KEPT_MS = 4000;
+	/** the bytes of a request's URI the question's reduction reads: what lies past them is not sent */
+	static URI_READ = 8192;
+	/** what stands where a part of the URI is not sent */
+	static REDACTED = '[redacted]';
+	/** how often an escaped name or value is decoded, and how deep a URL inside a value is read */
+	static NESTED_MAX = 3;
+	/**
+	 * The names a sender takes out of a report's URL beside Kernel.SECRET_NAME, in a path's segment and a query's
+	 * parameter alike: `auth` as a word, a session's id, an account's number, a one-time code's name in one word
+	 * (`otpcodes`)
+	 */
+	static NAME_MORE = /(?<![a-z])auth(?![a-z])|sess[-_]id|(?:account|acct)[-_]?(?:num|no)|(?<![a-z0-9])(?:otp|totp|mfa|2fa)codes?(?![a-z0-9])/i;
+	/** and in a query's parameter alone: a name that holds `key`, and `auth` at a word's end (`oauth`) */
+	static QUERY_MORE = /key|auth(?![a-z])/i;
+	/**
+	 * The names under which a marked value is a credential's to a sender beside Kernel.SECRET_NAME: `auth` at a word's
+	 * end, a session's id, an account's number, a one-time code's name in one word, and a name that holds `key` — the
+	 * search word `keyword` apart, whose value is judged
+	 */
+	static VALUE_NAME = /auth(?![a-z])|sess[-_]id|(?:account|acct)[-_]?(?:num|no)|(?<![a-z0-9])(?:otp|totp|mfa|2fa)codes?(?![a-z0-9])|key(?!words?(?![a-z]))/i;
+	/** what stands in a text between a credential's name and its value: the name's end, a quote, `:`, `=` or `=>`, an auth scheme */
+	static PAIR_BETWEEN = '[A-Za-z0-9_.\\-\\[\\]]{0,24}["\']?[ \\t\\r\\n]*(?:=>|[:=])[ \\t\\r\\n]*["\']?(?:(?:bearer|basic|token|digest)[ \\t\\r\\n]+)?';
+	/** and that value: up to the punctuation or the white space that ends it */
+	static PAIR_VALUE = '[^"\' \\t\\r\\n,;)&}>\\\\]{1,512}';
+	/** a run of a marked value that may be a URL or a query: it holds `=` and no white space, quote, `<` or `>` */
+	static VALUE_RUN = /[^\x00-\x20"'<>=]*=[^\x00-\x20"'<>]*/g;
+	/** where the sender beside this file leaves its patterns for a kernel built without `own` */
+	static OWN_SHARED = Symbol.for('ovos.codesafe.own');
+	/** no pattern of a site's own */
+	static OWN_NONE = Object.freeze({names: Object.freeze([]), texts: Object.freeze([])});
+	/** the patterns of a site's own a question reads at most, of each kind: more is taken for a fault */
+	static OWN_MAX = 64;
+	/** the milliseconds the site's own patterns may take over one question: past them it is not asked */
+	static OWN_MS = 50;
+	/** the short words that name a credential as a parameter and are a route's own words as a segment */
+	static PATH_PLAIN = /^(?:key|code|sig|pin|hash)$/i;
+	/** a path's segment that may be a generated token (looksSecret()) */
+	static TOKEN_SEGMENT = /^[A-Za-z0-9_.-]{20,}$/;
+	/** a segment ending so names a built asset or a media file, which is fetched without a credential */
+	static ASSET = /\.(?:js|mjs|cjs|jsx|ts|tsx|css|scss|less|map|wasm|woff2?|ttf|otf|eot|svg|png|jpe?g|gif|webp|avif|ico|bmp|mp3|mp4|webm|ogg|wav)$/i;
+	/** one well-formed UTF-8 character, or a byte that is part of none */
+	static UTF8 = new RegExp('([\\x00-\\x7f]|[\\xc2-\\xdf][\\x80-\\xbf]|\\xe0[\\xa0-\\xbf][\\x80-\\xbf]|[\\xe1-\\xec\\xee\\xef][\\x80-\\xbf]{2}|\\xed[\\x80-\\x9f][\\x80-\\xbf]|\\xf0[\\x90-\\xbf][\\x80-\\xbf]{2}|[\\xf1-\\xf3][\\x80-\\xbf]{3}|\\xf4[\\x80-\\x8f][\\x80-\\xbf]{2})|[\\x80-\\xff]', 'g');
+	
+	/** the key an answer is signed under, from the project's key; '' for none */
+	static key(apiKey) {
+		return apiKey === '' ? '' : createHmac('sha256', apiKey).update(Hold.KEY_LABEL).digest('hex');
+	}
+	
+	/** the signature of a verdict for one question: over the hash of the question's bytes and the verdict */
+	static sign(holdKey, question, verdict) {
+		const hash = createHash('sha256').update(question, 'utf8').digest('hex');
+		
+		return createHmac('sha256', holdKey).update(`${hash}\n${verdict}`).digest('hex');
+	}
+	
+	/**
+	 * The verdict an answer holds for this question, REFUSE or PASS: status 200, a JSON object of at most ANSWER_MAX
+	 * bytes, one of the two words and a signature that verifies, compared in constant time. Null for anything else
+	 */
+	static verdictOf(holdKey, question, status, answer) {
+		if (holdKey === '' || status !== 200 || typeof answer !== 'string' || Buffer.byteLength(answer, 'utf8') > Hold.ANSWER_MAX) {
+			return null;
+		}
+		let said = null;
+		try {
+			said = JSON.parse(answer);
+		} catch {
+			return null;
+		}
+		const verdict = said?.verdict;
+		const sig = said?.sig;
+		if (Array.isArray(said) || (verdict !== Hold.REFUSE && verdict !== Hold.PASS) || typeof sig !== 'string') {
+			return null;
+		}
+		const expected = Buffer.from(Hold.sign(holdKey, question, verdict), 'latin1');
+		const given = Buffer.from(sig, 'latin1');
+		
+		return given.length === expected.length && timingSafeEqual(given, expected) ? verdict : null;
+	}
+	
+	/**
+	 * Bytes as the UTF-8 text a question carries: every byte that is part of no well-formed character reads U+FFFD, one
+	 * for each such byte. The PHP twin's Hold::text(), byte for byte
+	 */
+	static text(bytes) {
+		const given = String(bytes);
+		if (/^[\x00-\x7f]*$/.test(given)) {
+			return given;
+		}
+		
+		return fromBytes(given.replace(Hold.UTF8, (byte, character) => character ?? '\xef\xbf\xbd'));
+	}
+	
+	/**
+	 * The URI a question carries: the request's as sent, in origin form, its first URI_READ bytes, without what a
+	 * sender takes out of a report's URL (#taken()). Nothing is decoded and written back: a part stays byte for byte
+	 * or reads REDACTED. An e-mail address and a user's name stay. Then every byte that is no printable ASCII is
+	 * written as its escape, and the whole is cut to URI_MAX bytes. The PHP twin's Hold::reduced(), byte for byte
+	 */
+	static reduced(bytes, own = Hold.OWN_NONE) {
+		const uri = Facts.originForm((String(bytes) || '/').slice(0, Hold.URI_READ));
+		// asked of the URI as sent: a name the kernel's own rule takes out is still a name to the site's
+		const taken = own.names.length === 0 ? Hold.#taken(uri, 0) : [...Hold.#taken(uri, 0), ...Hold.#ownTaken(uri, own.names)];
+		const kept = Hold.#ownCut(Hold.#without(uri, taken), own.texts);
+		const escaped = kept.replace(/[^\x21-\x7e]/g, (byte) => {
+			const hex = byte.charCodeAt(0).toString(16).toUpperCase();
+			
+			return `%${hex.padStart(2, '0')}`;
+		});
+		
+		return escaped.slice(0, Hold.URI_MAX);
+	}
+	
+	/** a text without the parts taken out of it: each reads REDACTED */
+	static #without(text, taken) {
+		let kept = '';
+		let at = 0;
+		for (const [start, end] of taken.sort((one, other) => one[0] - other[0] || one[1] - other[1])) {
+			// a part that begins inside the one before it, or where that one ends, is the same gap
+			if (start > at) {
+				kept += text.slice(at, start) + Hold.REDACTED;
+			}
+			at = Math.max(at, end);
+		}
+		
+		return kept + text.slice(at);
+	}
+	
+	/**
+	 * Whether a marked value under this name is not sent: a secret's name to the kernel (Kernel.SECRET_NAME), a
+	 * credential's to a sender (VALUE_NAME) or one of the site's own (`names`, own()), asked of the whole name and of
+	 * each part of it between `[`, `]` and `.`
+	 */
+	static withheld(name, names = []) {
+		return [name, ...name.split(/[[\].]+/)].some((part) => {
+			// the bytes around a name that are no printable ASCII hide it from neither kernel
+			const read = part.replace(/^[^\x21-\x7e]+|[^\x21-\x7e]+$/g, '');
+			
+			return Kernel.SECRET_NAME.test(read) || Hold.VALUE_NAME.test(read) || Hold.#ownNamed(read, names);
+		});
+	}
+	
+	/**
+	 * A marked value as a question carries it, read from its first Armed.VALUE_BYTES bytes. Each run of it without white
+	 * space, a quote, `<` or `>` that holds `=` is read as a URL (it holds a `?`) or as a query, and what a reduction
+	 * takes out of one (#taken()) reads REDACTED; so does the value of a pair written otherwise under a credential's
+	 * name (PAIR_BETWEEN) and every match of the site's own patterns (`texts`, own()). Every other byte stays. Then its
+	 * first VALUE_MAX bytes, as text() reads them. The PHP twin's Hold::valued(), byte for byte
+	 */
+	static valued(bytes, texts = []) {
+		const names = `${Kernel.SECRET_NAME.source}|${Hold.VALUE_NAME.source}`;
+		const pair = new RegExp(`((?:${names})${Hold.PAIR_BETWEEN})${Hold.PAIR_VALUE}`, 'gi');
+		const value = String(bytes).slice(0, Armed.VALUE_BYTES)
+			.replace(Hold.VALUE_RUN, (run) => Hold.#runReduced(run))
+			.replace(pair, (found, before) => before + Hold.REDACTED);
+		
+		return Hold.text(Hold.#ownCut(value, texts).slice(0, Hold.VALUE_MAX));
+	}
+	
+	/** one run of a marked value that holds `=` (VALUE_RUN), without what a reduction takes out of a URL */
+	static #runReduced(run) {
+		// a query is read as a URL's: behind a `?` of its own, which is taken off again
+		const query = run.includes('?') === false;
+		const read = query ? `?${run}` : run;
+		const kept = Hold.#without(read, Hold.#taken(read, 0));
+		
+		return query ? kept.slice(1) : kept;
+	}
+	
+	/**
+	 * A site's own patterns as a question reads them, from what its host handed over: `names`, asked of a parameter's
+	 * name, and `texts`, whose every match goes. Throws where that is anything but two lists of at most OWN_MAX
+	 * regular expressions: the question is then not asked
+	 */
+	static own(given) {
+		if (given === null || typeof given !== 'object' || Array.isArray(given)) {
+			throw new TypeError('no list of patterns');
+		}
+		const own = {};
+		for (const kind of Object.keys(Hold.OWN_NONE)) {
+			const patterns = given[kind] ?? [];
+			if (Array.isArray(patterns) === false || patterns.length > Hold.OWN_MAX || patterns.some((pattern) => pattern instanceof RegExp === false)) {
+				throw new TypeError(`${kind} is no list of at most ${Hold.OWN_MAX} patterns`);
+			}
+			own[kind] = [...patterns];
+		}
+		
+		return own;
+	}
+	
+	/**
+	 * Work that runs a site's own patterns, given OWN_MS for all of it: what it returns, or a throw where it ran
+	 * longer. A regular expression cannot be stopped from inside; the timer of a context of its own can
+	 */
+	static bounded(work) {
+		const context = createContext({work, out: null});
+		runInContext('out = work()', context, {timeout: Hold.OWN_MS});
+		
+		return context.out;
+	}
+	
+	/** whether one of the site's own patterns for a name matches this one, as it stands or without the bytes around it that are no printable ASCII */
+	static #ownNamed(name, names) {
+		const read = [...new Set([name, name.replace(/^[^\x21-\x7e]+|[^\x21-\x7e]+$/g, '')])].map((one) => Hold.#ownText(one));
+		
+		return names.some((pattern) => read.some((one) => new RegExp(pattern.source, pattern.flags.replace(/[gy]/g, '')).test(one)));
+	}
+	
+	/** bytes as the text a site's pattern is written for: the characters where they are well-formed UTF-8, else the bytes */
+	static #ownText(bytes) {
+		const text = fromBytes(bytes);
+		
+		return toBytes(text) === bytes ? text : bytes;
+	}
+	
+	/** a text with every match of the site's own patterns for a text reading REDACTED */
+	static #ownCut(bytes, texts) {
+		if (texts.length === 0) {
+			return bytes;
+		}
+		const read = Hold.#ownText(bytes);
+		const cut = texts.reduce(
+			(text, pattern) => text.replace(new RegExp(pattern.source, pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`), () => Hold.REDACTED),
+			read,
+		);
+		
+		return read === bytes ? cut : toBytes(cut);
+	}
+	
+	/**
+	 * The parts of a URL that the site's own patterns for a name take out: the value of a pair behind
+	 * `?`, `&` or `#` under such a name, as sent or decoded once, and the path's segment after a segment under such a
+	 * name
+	 */
+	static #ownTaken(url, names) {
+		const taken = [];
+		const asked = url.indexOf('?');
+		let start = 0;
+		let before = '';
+		for (const segment of (asked === -1 ? url : url.slice(0, asked)).split('/')) {
+			if (segment !== '' && before !== '' && Hold.#ownNamed(Facts.decodeOnce(before), names)) {
+				taken.push([start, start + segment.length]);
+			}
+			before = segment;
+			start += segment.length + 1;
+		}
+		// a name runs from a `?`, `&` or `#`, and from the last `?` in it too: `&a?name=` names both
+		for (const pair of [...url.matchAll(/[?&#]([^=&#]*)=([^&#]+)/g), ...url.matchAll(/\?([^=&#?]*)=([^&#]+)/g)]) {
+			if (Hold.#ownNamed(pair[1], names) || Hold.#ownNamed(Facts.decodeOnce(pair[1]), names)) {
+				const from = pair.index + pair[1].length + 2;
+				taken.push([from, from + pair[2].length]);
+			}
+		}
+		
+		return taken;
+	}
+	
+	/**
+	 * The parts of a URL a reduction takes out, each from an offset up to another, as any sender's reading finds them.
+	 * In the path, which a sender ends at the first `?`: the segment after one that names a secret, and a segment but
+	 * the first shaped like a token, up to a `#` in it. From the first `?`, `#` or `&` on, what stands between two `&`
+	 * as one pair: the value under a secret's name, and a value or a name that holds such a part as a URL of its own,
+	 * with what follows it up to the next `&`. And what stands between two `&` or `#` as one pair: the value under a
+	 * secret's name
+	 */
+	static #taken(url, depth) {
+		const taken = [];
+		const asked = url.indexOf('?');
+		let start = 0;
+		let before = '';
+		(asked === -1 ? url : url.slice(0, asked)).split('/').forEach((segment, at) => {
+			const mark = segment.indexOf('#');
+			const token = mark === -1 ? segment.length : mark;
+			if (segment !== '' && before !== '' && Hold.#named(before, false)) {
+				taken.push([start, start + segment.length]);
+			} else if (at > 0 && Hold.#tokenLike(segment.slice(0, token))) {
+				taken.push([start, start + token]);
+			}
+			before = segment;
+			start += segment.length + 1;
+		});
+		const opened = url.search(/[?#&]/);
+		start = opened === -1 ? url.length + 1 : opened + 1;
+		const whole = url.slice(1);
+		for (const group of start > url.length ? [] : url.slice(start).split('&')) {
+			const end = start + group.length;
+			const from = Hold.#pairTaken(group, depth, whole);
+			if (from !== null && start + from < end) {
+				taken.push([start + from, end]);
+			}
+			start = end + 1;
+		}
+		for (const pair of url.matchAll(/[?&#]([^=&#]*)=([^&#]+)/g)) {
+			if (Hold.#named(pair[1], true)) {
+				const from = pair.index + pair[1].length + 2;
+				taken.push([from, from + pair[2].length]);
+			}
+		}
+		
+		return taken;
+	}
+	
+	/**
+	 * From where one pair is taken out: 0 where its name holds what a reduction takes out (an encoded `=`, a path),
+	 * behind its `=` where the name is a secret's or the value holds such a thing; null for a pair that stays. A name
+	 * that is `whole`, the text this reading began with behind its first character, is being read as a URL already
+	 */
+	static #pairTaken(pair, depth, whole) {
+		const at = pair.indexOf('=');
+		const name = at === -1 ? pair : pair.slice(0, at);
+		if (name !== whole && Hold.#holds(name, depth)) {
+			return 0;
+		}
+		if (at === -1) {
+			return null;
+		}
+		
+		return Hold.#named(name, true) || Hold.#holds(pair.slice(at + 1), depth) ? at + 1 : null;
+	}
+	
+	/**
+	 * Whether a name or a value holds what a reduction takes out, read as decoded and as a query without its `?`. Past
+	 * NESTED_MAX levels whatever could hold a pair or a path is taken to
+	 */
+	static #holds(text, depth) {
+		const read = Hold.#stages(text).at(-1);
+		if (/[/=]/.test(read) === false) {
+			return false;
+		}
+		
+		return depth >= Hold.NESTED_MAX || Hold.#taken(`&${read}`, depth + 1).length > 0;
+	}
+	
+	/** a text as sent and after each decoding that still changes it, NESTED_MAX of them at most */
+	static #stages(text) {
+		const stages = [text];
+		for (let round = 0; round < Hold.NESTED_MAX; round++) {
+			const next = Facts.decodeOnce(text);
+			if (next === text) {
+				break;
+			}
+			stages.push(next);
+			text = next;
+		}
+		
+		return stages;
+	}
+	
+	/**
+	 * Whether a name is a secret's to a sender, as sent or at any decoding. It is read without the bytes that are no
+	 * printable ASCII: none at its ends, a `_` for a run of them inside. A parameter's name by Kernel.secretName(),
+	 * NAME_MORE and QUERY_MORE, whole and from its last `?` on; a path's segment by Kernel.SECRET_NAME and NAME_MORE,
+	 * unless it is a word of PATH_PLAIN
+	 */
+	static #named(name, query) {
+		return Hold.#stages(name).some((stage) => {
+			const read = stage.replace(/[^\x21-\x7e]+/g, '_').replace(/^_+|_+$/g, '');
+			if (Hold.NAME_MORE.test(read)) {
+				return true;
+			}
+			const asked = Math.max(read.lastIndexOf('?'), 0);
+			const last = read.slice(asked).replace(/^[?_]+|[?_]+$/g, '');
+			
+			return query
+				? Kernel.secretName(read) || Kernel.secretName(last) || Hold.QUERY_MORE.test(read)
+				: Kernel.SECRET_NAME.test(read) && Hold.PATH_PLAIN.test(read) === false;
+		});
+	}
+	
+	/** whether a segment as sent is shaped like a generated token; one line end after it hides none */
+	static #tokenLike(segment) {
+		const token = segment.endsWith('\n') ? segment.slice(0, -1) : segment;
+		
+		return Hold.TOKEN_SEGMENT.test(token) && Hold.looksSecret(token);
+	}
+	
+	/**
+	 * Whether a segment of TOKEN_SEGMENT's characters is a generated token and no slug, by the senders' rule: a JWT, a
+	 * UUID, 24 hex digits or more; else, unless it names an asset, 24 characters or more with a digit and one run
+	 * between `-`, `_` and `.` of 16 with a capital or of 32
+	 */
+	static looksSecret(segment) {
+		if (/^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(segment)
+			|| /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(segment)
+			|| /^[0-9a-f]{24,}$/i.test(segment)) {
+			return true;
+		}
+		if (Hold.ASSET.test(segment) || segment.length < 24) {
+			return false;
+		}
+		const longest = Math.max(...segment.split(/[-_.]+/).map((run) => run.length));
+		if (/[0-9]/.test(segment) === false) {
+			return false;
+		}
+		
+		return longest >= 32 || (longest >= 16 && /[A-Z]/.test(segment));
+	}
+	
+	/**
+	 * The question's body: the request's method, its URI as reduced() leaves it, the address and the user agent, why
+	 * it is held and what armed it (Armed's asked()), every text as text() reads it, the URI without what the site's
+	 * own patterns take out (`own`, own()). Throws where one of those patterns does not run
+	 */
+	static question(facts, why, armed, nonce, now, own = Hold.OWN_NONE) {
+		return JSON.stringify({
+			v: Hold.VERSION,
+			nonce,
+			at: now,
+			method: Hold.text(Facts.bytes(facts.method).slice(0, Hold.METHOD_MAX)),
+			uri: Hold.reduced(facts.sentUri(), own),
+			ip: facts.ip,
+			ua: Hold.text(String(facts.ua).slice(0, Hold.UA_MAX)),
+			why,
+			armed,
+		});
+	}
 }

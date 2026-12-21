@@ -27,8 +27,8 @@ The same rules are judged the same way by the PHP kernel in
 
 ## Status
 
-No version is published yet: the package name is reserved in `package.json`, and the first release will be
-announced in [CHANGELOG.md](CHANGELOG.md). Until then the API can change without notice.
+1.0.0 is the first version; [CHANGELOG.md](CHANGELOG.md) says what it holds. It is released as a tag of this
+repository and not on the npm registry: install it with `npm install github:ovos/codesafe-client-node#v1.0.0`.
 
 ## Requirements
 
