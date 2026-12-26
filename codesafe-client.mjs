@@ -366,7 +366,7 @@ export async function announceRelease(release = '', options = {}) {
  * moved with every change that matters to codesafe, so PROJECTS shows which
  * copy a service runs (ovos-play vendors it)
  */
-export const CLIENT = 'node-client/2026.12.26.1';
+export const CLIENT = 'node-client/2026.12.26.2';
 
 /** the hello's rhythm: shortly after init, then daily; a refused one an hour later */
 const HELLO_FIRST_MS = 10000;

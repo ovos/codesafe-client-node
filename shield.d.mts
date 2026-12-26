@@ -373,6 +373,10 @@ export const PLATFORM_MEMBERS: string[];
 
 /** How long a request's reports wait for its response, in ms. */
 export const REPORT_WAIT_MS: number;
+/** How long a request judged twice waits for its second look after its caller left, in ms. */
+export const LOOK_WAIT_MS: number;
+/** How many requests of a kernel wait so at a time. */
+export const LOOKS_WAITING_MAX: number;
 /** The browser's Fetch Metadata headers a report carries. */
 export const FETCH_HEADERS: string[];
 export const FETCH_VALUE_MAX: number;
@@ -446,7 +450,8 @@ export function armedNow(): Armed | null;
 
 /**
  * A request's second look, for a host whose Shield judges twice (`later`): called where the app
- * knows the caller and has parsed the body. `host` is Koa's ctx or Express's req.
+ * knows the caller and has parsed the body. `host` is Koa's ctx or Express's req. The look judges
+ * whatever became of the answer: a request whose caller left is judged as any other.
  *
  * Without `run`: true where the request was refused (the answer is written, and the app ends the
  * request), else false; a promise of either where codesafe is asked first. Never throws.

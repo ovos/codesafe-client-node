@@ -13501,6 +13501,15 @@ function uploadNames(files) {
 export const REPORT_WAIT_MS = 30000;
 
 /**
+ * ms a request waits for its second look after its caller left before the app began its answer (lookKept()): the
+ * chain that caller started still runs, and what the second look says of the request is what is counted and reported
+ */
+export const LOOK_WAIT_MS = 5000;
+
+/** how many requests of a kernel wait so at a time: one past it is settled at once, so callers who leave fill no memory */
+export const LOOKS_WAITING_MAX = 1000;
+
+/**
  * The trace id of a W3C traceparent header (`00-<32 hex>-<16 hex>-<2 hex>`), null when it is absent or malformed —
  * php-library's Trace::fromTraceparent(), rule for rule
  */
@@ -13962,7 +13971,8 @@ function hearing(armed, res) {
  * The witnesses of a request the kernel armed, on a response that says when it is done: the answer's writer, where
  * the content witness can speak, hears each piece and hands it on as it came; when the answer is finished, or the
  * visitor left, the time is read and what the witnesses saw is reported once (Kernel's landed()), with the status
- * the site answered. A witness that speaks after that is reported too, for a while (Armed's later()). Never throws
+ * the site answered. A witness that speaks after that is reported too, for a while (Armed's later()), and so is
+ * every witness of a request armed when its answer was done or its visitor gone. Never throws
  */
 function witnessed(kernel, armed, facts, res) {
 	hearing(armed, res);
@@ -14007,6 +14017,12 @@ function witnessed(kernel, armed, facts, res) {
 			// a kernel without late reports: the one report stands
 		}
 	};
+	// armed after the answer's end, as a second look arms a request whose caller left: no event comes to wait for
+	if (res.writableFinished === true || res.destroyed === true) {
+		close();
+		
+		return;
+	}
 	res.once('finish', close);
 	res.once('close', close);
 }
@@ -14089,32 +14105,79 @@ const toldCaller = (host, own, told, later) => {
 /** what a request's first look left for its second (shieldAgain()), by the Node request it came in */
 const looks = new WeakMap();
 
+/** how many requests of a kernel wait for their second look (lookKept()), by the kernel */
+const waits = new WeakMap();
+
+/**
+ * What a second look's verdict holds beyond `first`: the rules it matched, each with its outcome, that `first` did
+ * not — for a request whose first verdict was counted and reported before the second look came. Null where it holds
+ * nothing more
+ */
+const beyond = (first, second) => {
+	const key = (one) => `${one.rule?.id}:${one.outcome}`;
+	const had = new Set([first, ...first.also].map(key));
+	const more = [second, ...second.also].filter((one) => one.isPass() === false && one.rule !== null && had.has(key(one)) === false);
+	
+	return more.length === 0 ? null : more[0].with(more.slice(1), second.rated);
+};
+
 /**
  * A request judged twice (`later` on koaShield() and expressShield()), after its first look: what the second needs —
  * the kernel, the first verdict, `build` for the request's facts as the app has them then, `refuse` for a refusal —
  * and the one settling of the request (Kernel's settle()), by the verdict that stands: this look's where it refuses,
- * the second look's where one comes, else this look's once the answer is done. `slot` is what the request's chain
- * runs in (watched()). Null for a request the adapter could not read or judge
+ * the second look's where one comes, else this look's once the answer is done. A caller who leaves ends no chain: a
+ * request whose caller left before the app began its answer waits for its second look, LOOK_WAIT_MS at most,
+ * LOOKS_WAITING_MAX requests of a kernel at a time, and until its chain is done where the adapter can tell (`over`).
+ * A second look that comes after this look's verdict was settled judges all the same (`again`), and what its verdict
+ * holds beyond this one is counted and reported (`add`). `slot` is what the request's chain runs in (watched()).
+ * Null for a request the adapter could not read or judge
  */
 function lookKept(kernel, req, res, seen, first, build, refuse, traceparent) {
 	if (seen.facts === undefined || first === null || first === undefined) {
 		return null;
 	}
 	let trace = null;
+	// the timer of a request that waits for its second look
+	let wait = null;
+	// whether the request's chain is done
+	let done = false;
+	// `work` with what it reports sent as this request's, under its one trace id
+	const said = (facts, work) => {
+		try {
+			trace ??= traceOf(traceparent) ?? randomBytes(16).toString('hex');
+			reporting(kernel, facts, res, () => trace, work);
+		} catch {
+			// counting and reporting are best-effort
+		}
+	};
 	const look = {
 		kernel, res, seen, first, build, refuse,
 		slot: {armed: null, held: false},
 		settled: false,
+		// whether the second look came: it judges a request once, whatever became of the answer
+		again: false,
 		settle: (verdict, facts) => {
 			if (look.settled) {
 				return;
 			}
 			look.settled = true;
-			try {
-				trace ??= traceOf(traceparent) ?? randomBytes(16).toString('hex');
-				reporting(kernel, facts, res, () => trace, () => kernel.settle(verdict, facts, seen.consent));
-			} catch {
-				// counting and reporting are best-effort
+			if (wait !== null) {
+				clearTimeout(wait);
+				waits.set(kernel, waits.get(kernel) - 1);
+			}
+			said(facts, () => kernel.settle(verdict, facts, seen.consent));
+		},
+		add: (verdict, facts) => said(facts, () => {
+			const more = beyond(first, verdict);
+			if (more !== null) {
+				kernel.count(more);
+				kernel.report(more, facts);
+			}
+		}),
+		over: () => {
+			done = true;
+			if (wait !== null) {
+				look.settle(first, seen.facts);
 			}
 		},
 	};
@@ -14125,10 +14188,24 @@ function lookKept(kernel, req, res, seen, first, build, refuse, traceparent) {
 		return look;
 	}
 	const end = () => look.settle(first, seen.facts);
+	// the caller left, and the chain it started still runs: the request waits for the second look that chain may ask
+	// for. One the app began to answer, or whose chain is done, has none to come
+	const left = () => {
+		const waiting = waits.get(kernel) ?? 0;
+		if (look.settled || done || res.headersSent === true || waiting >= LOOKS_WAITING_MAX) {
+			end();
+			
+			return;
+		}
+		wait = setTimeout(end, LOOK_WAIT_MS);
+		waits.set(kernel, waiting + 1);
+		// a request that waits keeps no process alive
+		wait.unref?.();
+	};
 	try {
 		looks.set(req, look);
 		res.once('finish', end);
-		res.once('close', end);
+		res.once('close', left);
 	} catch {
 		// a request or a response that keeps nothing: no second look finds it
 		end();
@@ -14149,8 +14226,9 @@ function lookKept(kernel, req, res, seen, first, build, refuse, traceparent) {
  *
  * Without `run`: true where the request was refused — the answer is written, 403 or 429, and the app ends the
  * request — else false; a promise of either where a question was put. With `run`, the rest of the chain: what it
- * returns, undefined after a refusal. A request the first look did not keep, one settled already (a second call, an
- * answer that is done) and a look that throws change nothing: fails open
+ * returns, undefined after a refusal. The look judges whatever became of the answer: a request whose caller left, or
+ * whose answer is done, is judged as any other, and a refusal ends it though nothing can be written. A request the
+ * first look did not keep, a second call and a look that throws change nothing: fails open
  */
 export function shieldAgain(host, told = {}, run = null) {
 	const serve = () => (typeof run === 'function' ? run() : false);
@@ -14160,9 +14238,11 @@ export function shieldAgain(host, told = {}, run = null) {
 	} catch {
 		look = null;
 	}
-	if (look === null || look.settled) {
+	// asked of the look, not of the answer: a caller who left, or an answer that is done, ends no chain
+	if (look === null || look.again) {
 		return serve();
 	}
+	look.again = true;
 	const {kernel, seen, res, slot} = look;
 	let verdict;
 	let facts;
@@ -14177,14 +14257,23 @@ export function shieldAgain(host, told = {}, run = null) {
 		// the first look's verdict stands, settled once the answer is done
 		return serve();
 	}
-	look.settle(verdict, facts);
+	if (look.settled) {
+		// the first verdict was counted and reported before this look came: what this one holds beyond it is told too
+		look.add(verdict, facts);
+	} else {
+		look.settle(verdict, facts);
+	}
 	// the decoy and the witnesses read the request as the app told it
 	seen.facts = facts;
 	const refusedBy = (refusal) => {
 		if (refusal?.isBlock?.() !== true) {
 			return false;
 		}
-		look.refuse(refusal);
+		try {
+			look.refuse(refusal);
+		} catch {
+			// an answer whose head went out takes no refusal: the request ends here all the same
+		}
 		
 		return true;
 	};
@@ -14345,7 +14434,12 @@ export function koaShield(kernel, {consent, authed = null, session = null, user 
 			
 			return;
 		}
-		await watched(kernel, seen, verdict, tells, ctx.res, next, refuse, null, look?.slot ?? null);
+		try {
+			await watched(kernel, seen, verdict, tells, ctx.res, next, refuse, null, look?.slot ?? null);
+		} finally {
+			// the chain is done: a request whose caller left has no second look to wait for
+			look?.over();
+		}
 		// a refusal carries no decoy
 		if (refused) {
 			return;

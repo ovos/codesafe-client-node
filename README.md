@@ -28,9 +28,9 @@ The same rules are judged the same way by the PHP kernel in
 
 ## Status
 
-1.0.2 is the current version; [CHANGELOG.md](CHANGELOG.md) says what each version holds. A version is released
+1.0.3 is the current version; [CHANGELOG.md](CHANGELOG.md) says what each version holds. A version is released
 as a tag of this repository and not on the npm registry: install it with
-`npm install github:ovos/codesafe-client-node#v1.0.2`.
+`npm install github:ovos/codesafe-client-node#v1.0.3`.
 
 ## Requirements
 
@@ -138,6 +138,10 @@ An app without such a place calls `shieldAgain(ctx, {authed, staff})` itself: it
 request was refused and the app must stop, `false` where it goes on, and a promise of one of the two where
 codesafe is asked first. A route that never looks again is only watched: with `later: true` and no second
 look the Shield protects less than with `authed` on the first.
+
+The second look does not ask what became of the answer. A caller who sends a request and hangs up ends no chain
+in a Node app, so that caller's request is judged as one whose caller waits, and a refusal ends it though nobody
+reads the answer. This comes with 1.0.3: a host that judges twice enforces only from that version on.
 
 ### The refusals of one account
 

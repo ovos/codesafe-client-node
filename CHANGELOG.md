@@ -3,6 +3,23 @@
 Each entry names the wire string the client sends with every report (`CLIENT`, `node-client/<date>.<n>`),
 which is how a codesafe instance shows what a service runs.
 
+## 1.0.3
+
+2026-12-26. Wire string `node-client/2026.12.26.2`. A fix for a host that judges a request twice (`later: true`). A
+host with one look runs as before.
+
+- **The second look judges a caller who has left.** A request whose caller hung up between the two looks, or
+  whose answer was done before the app asked, was not judged a second time. The app's chain went on, so the route
+  ran, and a rule only the second look decides was passed: one for callers who are not signed in, one for
+  everybody but staff, one on a value of the body. The second look now judges whatever became of the answer, and
+  a refusal ends the request though nobody reads it: `shieldAgain()` answers `true`, and `koaShieldLater()` and
+  `expressShieldLater()` do not run the rest. A host that judges twice enforces only from this version on.
+- Such a request is counted and reported once, as any other. After its caller left it waits for its second look,
+  5 seconds at most (`LOOK_WAIT_MS`) and 1000 requests of a kernel at a time (`LOOKS_WAITING_MAX`), under
+  `koaShield()` until its chain is done. Then the first look's verdict is settled, and a second look that comes
+  later still counts and reports what it found beyond it. The report of a refusal nobody read carries no status.
+- A request the second look arms after its answer's end reports what its witnesses see as they speak.
+
 ## 1.0.2
 
 2026-12-26. Wire string `node-client/2026.12.26.1`, as in 1.0.1: the three modules are the same files, byte for
