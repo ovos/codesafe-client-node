@@ -121,6 +121,16 @@
  *   reportRefusal('auth_failure',
  *     'login failed for ' + proseName(username), contextFromRequest(req));
  *
+ * reportRefused(request, response, userId) reports a request the app refused
+ * a signed-in user, an answer of 403, as a permission_denied event that names
+ * the user; koaRefusals({user}) and expressRefusals({user}) call it for every
+ * answer, `user` a function of ctx (Koa) or req (Express) that gives the
+ * signed-in account's id. codesafe counts how many DIFFERENT requests one
+ * account was refused within minutes and marks that account's issue: an
+ * account trying what it may reach. A refusal of nobody signed in is not
+ * reported: an address that asks without an account is a crawler or a
+ * scanner. See reportRefused() for its bounds.
+ *
  * Hooks uncaughtException and unhandledRejection; for uncaughtException
  * the report is awaited (1s cap) before the process exits non-zero.
  * flush(timeoutMs) resolves once every report already on the wire has
@@ -137,6 +147,7 @@
  * audited reveal — a value masked here could never be revealed. Every failure
  * is swallowed — reporting must never break the host.
  */
+import {createHash} from 'node:crypto';
 import {hostname} from 'node:os';
 import {existsSync, readFileSync, statSync} from 'node:fs';
 import {readFile, stat} from 'node:fs/promises';
@@ -355,7 +366,7 @@ export async function announceRelease(release = '', options = {}) {
  * moved with every change that matters to codesafe, so PROJECTS shows which
  * copy a service runs (ovos-play vendors it)
  */
-export const CLIENT = 'node-client/2026.12.13.1';
+export const CLIENT = 'node-client/2026.12.26.1';
 
 /** the hello's rhythm: shortly after init, then daily; a refused one an hour later */
 const HELLO_FIRST_MS = 10000;
@@ -1542,6 +1553,114 @@ export async function reportRefusal(kind, message = '', extra = {}, priority = n
 	};
 	// the Shield's reports handed over together (one request's, shield.mjs) go in one POST
 	await (SHIELD_KINDS.includes(kind) ? sendTogether(payload) : send(payload, false));
+}
+
+/** the refusals reportRefused() hands over a minute: a third of the app's own security budget, which failed sign-ins need */
+export const REFUSED_PER_MINUTE = 20;
+/** how long the same request refused the same user is not reported again, in ms */
+export const REFUSED_AGAIN_MS = 60000;
+/** the refusals remembered for that: past them the oldest goes */
+const REFUSED_KEPT = 1000;
+
+let refusedTimes = [];
+const refusedSeen = new Map();
+
+/**
+ * Report a request the app refused a signed-in user as a permission_denied
+ * event that names the user (context.userId): codesafe counts how many
+ * different requests one account was refused within minutes and marks that
+ * account's issue. Reported only for an answer of 403 and a user the app
+ * names, and never for the Shield's own refusal, which the Shield reports.
+ * The same request refused the same user again within REFUSED_AGAIN_MS is
+ * not reported twice, as a count of different requests gains nothing by it,
+ * and at most REFUSED_PER_MINUTE go out a minute. `userId` is the app's id of
+ * the account, the one its other reports name. `url` is the request as it
+ * came, where a router changed request.url since. The report carries
+ * `extra.refused`, a short hash of the method and the path as they came:
+ * the path is sent with its token-like ids blanked (scrub()), so two
+ * documents named by such an id are told apart by the hash alone. Returns
+ * whether a report was handed over. Never throws.
+ */
+export function reportRefused(request, response, userId, {url = null, route = undefined} = {}) {
+	try {
+		const user = userId === null || userId === undefined ? '' : String(userId).slice(0, 64);
+		if (!config || user === '' || Number(response?.statusCode) !== 403
+			|| response?.getHeader?.('x-shield-rule') !== undefined) {
+			return false;
+		}
+		const method = String(request?.method ?? '').toUpperCase();
+		const asked = String(url ?? request?.originalUrl ?? request?.url ?? '');
+		const path = asked.split(/[?#]/)[0];
+		if (path === '') {
+			return false;
+		}
+		const now = Date.now();
+		const key = user + ' ' + method + ' ' + path;
+		const last = refusedSeen.get(key);
+		if (last !== undefined && now - last < REFUSED_AGAIN_MS) {
+			return false;
+		}
+		while (refusedTimes.length > 0 && now - refusedTimes[0] > 60000) {
+			refusedTimes.shift();
+		}
+		if (refusedTimes.length >= REFUSED_PER_MINUTE) {
+			return false;
+		}
+		refusedTimes.push(now);
+		// set anew, so the keys stay in the order of their last refusal and the first is the oldest
+		refusedSeen.delete(key);
+		refusedSeen.set(key, now);
+		if (refusedSeen.size > REFUSED_KEPT) {
+			refusedSeen.delete(refusedSeen.keys().next().value);
+		}
+		const refused = createHash('sha256').update(method + ' ' + path).digest('hex').slice(0, 12);
+		reportRefusal('permission_denied', '403 Forbidden: ' + method + ' ' + scrub(path, 256), {
+			...contextFromRequest(request, response, route),
+			uri: scrub(asked, 2000),
+			userId: user,
+			refused,
+		}).catch(() => {});
+		
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/** a host's own word on who is signed in: the account's id, '' where it names nobody or throws */
+const refusedUser = (user, host) => {
+	try {
+		const id = typeof user === 'function' ? user(host) : null;
+		
+		return id === null || id === undefined || id === false ? '' : String(id);
+	} catch {
+		return '';
+	}
+};
+
+/**
+ * reportRefused() as a Koa middleware, mounted before the app's own: `user`
+ * is asked of ctx once the answer is done, so the session or token
+ * middleware may come after it, and gives the signed-in account's id or
+ * nothing
+ */
+export function koaRefusals({user = null} = {}) {
+	return (ctx, next) => {
+		// as it came: a mounted app reads a shorter path while it runs
+		const url = ctx.originalUrl ?? ctx.url;
+		ctx.res?.once?.('finish', () => reportRefused(ctx.req, ctx.res, refusedUser(user, ctx), {url}));
+		
+		return next();
+	};
+}
+
+/** the same for Express and connect, as (req, res, next): `user` is asked of req */
+export function expressRefusals({user = null} = {}) {
+	return (req, res, next) => {
+		const url = req.originalUrl ?? req.url;
+		res?.once?.('finish', () => reportRefused(req, res, refusedUser(user, req), {url}));
+		next?.();
+	};
 }
 
 /**

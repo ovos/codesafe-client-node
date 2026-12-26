@@ -4,6 +4,38 @@ Versions follow [semantic versioning](https://semver.org/). Each entry names the
 sends with every report (`CLIENT`, `node-client/<date>.<n>`), which is how a codesafe instance shows what a
 service runs.
 
+## 1.1.0
+
+2026-12-26. Wire string `node-client/2026.12.26.1`. The files are those of codesafe's development branch on that
+day. No name is removed, and the kernel judges the rules it was served before as it did. Three things start by
+themselves in an app that changes nothing: codesafe serves the kernel the rules written in the new words, the
+kernel reports a call into the app's own network, and a report that comes after the answer is still sent. The
+last two refuse nothing.
+
+- **A second look, for an app that learns its caller inside its routes.** `koaShield()` and `expressShield()`
+  take `later: true`: the first look, before the routes, refuses what needs no caller, and `koaShieldLater()`,
+  `expressShieldLater()` or `shieldAgain()` judge the request again where the app knows who is signed in and
+  has parsed the body. A rate rule counts the request once for both looks. A route that never looks again is
+  only watched.
+- **The people who run the app.** `staff`, a function of `ctx` or `req`, says whether the signed-in user is one
+  of them. A signed-in user it answers `false` for is judged as a caller who is not signed in is: where
+  anybody may register, an account proves nothing. Without `staff` every signed-in user is trusted, as before.
+- **Administrators' roles.** `roles` names the roles that carry an administrator's rights in the app, 16 at
+  most. A request that asks for one, as a value or as a key, is marked; where codesafe's operator switched
+  hold and ask on for the project, such a request that changes state is held and judged.
+- **A call into the app's own network.** The kernel reads off a host's spelling whether it is a cloud's
+  metadata service, the machine itself or the network around it, and reports when the app's own call to such
+  an address, one the request itself named, went out. Only in an app that says who is signed in (`authed`).
+- **New words in the pull.** The kernel names `inside` and `json-values`, and `staff` where the app gives it,
+  so codesafe serves it the rules written in them. One of codesafe's payload guards is such a rule: it looks
+  for a cloud's metadata address in a request, in every value of a JSON body too.
+- **The refusals of one account.** `reportRefused()`, and the middlewares `koaRefusals({user})` and
+  `expressRefusals({user})`, report a 403 the app answered a signed-in user. codesafe counts how many
+  different requests one account was refused within minutes, and marks the account that keeps trying what it
+  may not reach.
+- A report of what a request with attack values did that comes within 30 seconds after the answer is still
+  sent, twice a request at most.
+
 ## 1.0.0
 
 2026-12-21. Wire string `node-client/2026.12.13.1`. The first version: the files are those of codesafe 1.0.5,

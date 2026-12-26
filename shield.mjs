@@ -185,6 +185,14 @@ export const KIND_VPATCH = 'vpatch';
 /** a vpatch's frame targets, without a name — a platform module names its own (targets()) — and the prefixes that take one (`query:file`) */
 export const TARGETS = ['method', 'path'];
 export const TARGET_PREFIXES = ['query', 'body', 'request', 'json', 'cookie', 'header', 'file', 'file-content', 'query-keys', 'body-keys'];
+/**
+ * the target that reads every value of a JSON body, at any depth, as `json:*` does, JSON_VALUES_READ of them at most
+ * — and reads only what the kernel holds: a body it did not read whole gives it nothing and leaves no condition
+ * unanswered, so a rule that blocks by it never refuses a body for its size
+ */
+export const TARGET_JSON_VALUES = 'json-values';
+/** the values of one body the json-values target reads at most, in the document's order */
+export const JSON_VALUES_READ = 4096;
 /** the decode steps; `json:<dot.path>` is json walked to a path, as the json: target walks a body; a platform module decodes its own (decodes()) */
 export const DECODES = ['url', 'base64', 'json'];
 /**
@@ -251,9 +259,9 @@ export const JSON_VALUES_MAX = 131072;
 export const JSON_DEPTH = 512;
 export const TESTS = ['equals', 'in', 'not_in', 'prefix', 'suffix', 'contains', 'regex', 'not_prefix', 'not_suffix', 'not_contains',
 	'not_regex', 'numeric', 'not_numeric', 'exists', 'longer_than', 'greater_than', 'less_than', 'offsite', 'has_quote', 'has_markup',
-	'unsafe_html', 'nonce_invalid'];
+	'unsafe_html', 'nonce_invalid', 'inside', 'cloud_metadata'];
 export const LIST_TESTS = ['in', 'not_in'];
-export const BARE_TESTS = ['numeric', 'not_numeric', 'exists', 'offsite', 'has_quote', 'has_markup', 'unsafe_html'];
+export const BARE_TESTS = ['numeric', 'not_numeric', 'exists', 'offsite', 'has_quote', 'has_markup', 'unsafe_html', 'inside', 'cloud_metadata'];
 /** the tests the host answers: unanswered they only observe, and never sit in a group, where one branch would answer for the others */
 export const HOST_TESTS = ['nonce_invalid', 'unsafe_html'];
 /** the tests a condition names the handler a request reaches with, not what an exploit carries (Ruleset.selects()) */
@@ -297,14 +305,15 @@ export const FILE_TEST_MIN = 65536;
 /**
  * what a test over an upload's bytes weighs against a literal one: the markup test 4, the URL test (offsite) 2 and the
  * host's HTML filter (wp_kses_post(), up to 6 s a MiB) 512, as in the PHP twin — offsite runs here at most 7 ms a MiB
- * (a host's trailing dots), so 8 MiB of it alone takes 50 ms and 16 MiB 110 ms; a regex 2048 times its cost over
+ * (a host's trailing dots), so 8 MiB of it alone takes 50 ms and 16 MiB 110 ms, and the two tests for an inside
+ * address read a value as it does; a regex 2048 times its cost over
  * RegexGate.RUN_COST_MAX
  * (Kernel.#weighted()), as V8 backtracks the shapes the gate admits quadratically (`a[^=]*=b` over a run of `a`: 300 ms
  * over 16 KiB, 4.6 s over 64 KiB), so a pattern with `+` reads 8 KiB of a request's uploads, whole, and one of counts
  * alone further (`\w{0,200}x` weighs 402, 41 KiB) — one without a quantifier (RegexGate.width()) 1, as V8 runs it in a
  * line (a 600-byte one at most 4.4 ms a MiB); every other test weighs 1
  */
-export const FILE_WEIGHTS = {has_markup: 4, offsite: 2, unsafe_html: 512, regex: 2048, not_regex: 2048};
+export const FILE_WEIGHTS = {has_markup: 4, offsite: 2, unsafe_html: 512, regex: 2048, not_regex: 2048, inside: 2, cloud_metadata: 2};
 /** a value at least this long that a literal test folds is folded in one pass over its bytes, never a call per run of capitals */
 const FOLD_PASS_MIN = 1024;
 /** the bytes a run's search (RegexGate.literals()) folds at a time, so it stops near where the run is found */
@@ -819,6 +828,18 @@ const readsTheEnd = (pattern) => {
 	return false;
 };
 
+/** The roles a host told as a mark is read by them (Facts.rolesOf()): the names, the longest one's length, the pattern of a claim in a text */
+class Roles {
+	constructor(names) {
+		this.names = names;
+		this.longest = Math.max(...names.map((name) => name.length));
+		const any = names.map((name) => name.replace(/\./g, '\\.')).join('|');
+		// `role`, the rest of its key, `:` or `=`, then the name: at once, or as one of a list's; a name is no part of a longer word
+		const before = String.raw`role[a-z0-9_]{0,24}["']?[\t\n\r ]{0,4}[:=][\t\n\r ]{0,4}(?:["']?|\[[^\]]{0,256}?(?<![A-Za-z0-9_-]))`;
+		this.claim = new RegExp(`${before}(${any})(?![A-Za-z0-9_-])`, 'i');
+	}
+}
+
 /**
  * What the adapter tells the kernel about the request, every string a byte
  * string. The kernel never reads a request object; the adapters below build
@@ -905,6 +926,42 @@ export class Facts {
 	/** the bytes of the host's token for a browser session (who) a request keeps at most: a longer one is none */
 	static WHO_MAX = 256;
 	
+	/** the capability a vpatch's `lacks:` asks of the host's `staff` alone (can()) */
+	static STAFF = 'staff';
+	
+	/** the role names a host tells at most (rolesOf()), and one of them: 3 to 64 plain characters, a blank only inside */
+	static ROLES_MAX = 16;
+	static ROLE = /^[A-Za-z0-9_.:-][A-Za-z0-9_.: -]{1,62}[A-Za-z0-9_.:-]$/;
+	/** the lists of roles read already, by the list a host gave */
+	static #rolesRead = new WeakMap();
+	
+	/**
+	 * The roles a host says carry an administrator's rights, as a mark is read by them (Kernel.markOf()): the names in
+	 * ASCII lower case, each once, ROLES_MAX at most, the longest one's length, and the pattern that finds a claim
+	 * inside a text — `role… :` or `role… =`, then a name, alone or in a list. null for none. Read once for a list:
+	 * an adapter hands every request the same one
+	 */
+	static rolesOf(given) {
+		if (given instanceof Roles) {
+			return given;
+		}
+		if (Array.isArray(given) === false) {
+			return null;
+		}
+		if (Facts.#rolesRead.has(given) === false) {
+			const names = [];
+			for (const name of given) {
+				const lower = typeof name === 'string' && Facts.ROLE.test(name) ? asciiLower(name) : '';
+				if (lower !== '' && names.length < Facts.ROLES_MAX && names.includes(lower) === false) {
+					names.push(lower);
+				}
+			}
+			Facts.#rolesRead.set(given, names.length === 0 ? null : new Roles(names));
+		}
+		
+		return Facts.#rolesRead.get(given);
+	}
+	
 	/** the largest size a report's body_bytes names (bodyBytes()): 1 GiB, past any upload limit a site sets */
 	static BODY_BYTES_MAX = 1073741824;
 	
@@ -960,12 +1017,18 @@ export class Facts {
 	 *   and only the same token confirms it (Kernel's stepBack()); at most WHO_MAX bytes, '' or longer is none; null
 	 *   where the host has none;
 	 *   caseless true where the host routes a path without case (Express's and koa-router's default): a `path` condition
-	 *   then reads it without case whatever its `ci`
+	 *   then reads it without case whatever its `ci`;
+	 *   roles the names of the roles that carry an administrator's rights on this host (WordPress's `administrator`), as
+	 *   a request spells them: a request that names one carries a mark (Kernel.markOf()). Read by rolesOf(); none where
+	 *   the host gives none;
+	 *   staff whether the signed-in caller is one of the people who run the site (WordPress: who may edit posts): false
+	 *   for a member who only has an account, null where the host does not say. A member is armed as a visitor is
+	 *   (Kernel's arm()), and `lacks:staff` is answered by this alone (can())
 	 */
 	constructor({method = 'GET', uri = '/', ua = '', ip = '', authed = false, user = '', body = null,
 		query = {}, form = {}, json = null, cookies = {}, headers = {}, files = {}, can = null, nonce = null, callerKnown = true,
 		kses = null, uploads = {}, fileReader = null, jsonUnread = false, platforms = [], options = {}, request = null, raw = null, serverScript = '',
-		standing = null, session = null, who = null, caseless = false, queryCut = false, fields = null} = {}) {
+		standing = null, session = null, who = null, caseless = false, queryCut = false, fields = null, roles = null, staff = null} = {}) {
 		// a method given empty stays empty, as the PHP twin keeps it (a batch's item may name one)
 		this.method = String(method ?? 'GET');
 		this.rawUri = String(uri || '/').slice(0, Facts.RAW_URI_MAX);
@@ -1005,11 +1068,15 @@ export class Facts {
 		this.session = typeof session === 'boolean' ? session : null;
 		this.who = typeof who === 'string' && who !== '' && Buffer.byteLength(who, 'utf8') <= Facts.WHO_MAX ? who : null;
 		this.caseless = caseless === true;
-		// signed in only when `authed` is true, each answer a function or none, `session` as the host said it
+		this.roles = Facts.rolesOf(roles);
+		// anything but a boolean is the host not saying
+		this.staff = typeof staff === 'boolean' ? staff : null;
+		// signed in only when `authed` is true, each answer a function or none, `session` and `staff` as the host said them
 		this.#standing = standing !== null && typeof standing === 'object'
 			? {authed: standing.authed === true, can: typeof standing.can === 'function' ? standing.can : null,
 				nonce: typeof standing.nonce === 'function' ? standing.nonce : null,
-				session: typeof standing.session === 'boolean' ? standing.session : null}
+				session: typeof standing.session === 'boolean' ? standing.session : null,
+				staff: typeof standing.staff === 'boolean' ? standing.staff : null}
 			: null;
 		/** the request a sub-request came in, whose superglobals its handler reads too (derived()) */
 		this.outer = null;
@@ -1037,6 +1104,7 @@ export class Facts {
 				kses: (value) => this.htmlUnsafe(value), uploads: this.uploads,
 				fileReader: this.#handedReader(),
 				platforms: this.platforms, options: this.options, request: this.request, serverScript: this.#serverScript, caseless: this.caseless,
+				roles: this.roles, staff: standing.staff,
 				// already bytes: handed over as such, never encoded again
 				raw: () => (this.raw() === null ? null : Buffer.from(this.raw(), 'latin1'))});
 			// as this request holds them: the constructor would read the uri once more and cut it to RAW_URI_MAX
@@ -1080,7 +1148,7 @@ export class Facts {
 	derived(method, uri, query, form, json, headers, sentUri = uri, options = {}) {
 		const sub = new Facts({method, uri, ip: this.ip, authed: this.authed, user: this.user, query, form, json, headers, can: this.#can,
 			nonce: this.#nonce, callerKnown: this.callerKnown, kses: this.#kses, platforms: this.platforms, options: {...this.options, ...options},
-			standing: this.#standing, session: this.session, who: this.who, caseless: this.caseless});
+			standing: this.#standing, session: this.session, who: this.who, caseless: this.caseless, roles: this.roles, staff: this.staff});
 		sub.#sentUri = Facts.bytes(sentUri || '/');
 		// the caller's own user agent, already bytes
 		sub.ua = this.ua;
@@ -1108,7 +1176,7 @@ export class Facts {
 				callerKnown: this.callerKnown, kses: (value) => this.htmlUnsafe(value), uploads: this.uploads,
 				fileReader: this.#handedReader(),
 				platforms, options: this.options, request: this.request, serverScript: this.#serverScript, standing: this.#standing, session: this.session,
-				who: this.who, caseless: this.caseless,
+				who: this.who, caseless: this.caseless, roles: this.roles, staff: this.staff,
 				// already bytes: handed over as such, never encoded again
 				raw: () => (this.raw() === null ? null : Buffer.from(this.raw(), 'latin1'))});
 			// as this request holds them: the constructor would read the uri once more and cut it to RAW_URI_MAX
@@ -1142,7 +1210,7 @@ export class Facts {
 				kses: (value) => this.htmlUnsafe(value), uploads: this.uploads,
 				fileReader: this.#handedReader(),
 				platforms: this.platforms, options: this.options, request: this.request === null ? null : drop(this.request), serverScript: this.#serverScript,
-				standing: this.#standing, session: this.session, who: this.who, caseless: this.caseless,
+				standing: this.#standing, session: this.session, who: this.who, caseless: this.caseless, roles: this.roles, staff: this.staff,
 				// already bytes: handed over as such, never encoded again
 				raw: () => (this.raw() === null ? null : Buffer.from(this.raw(), 'latin1'))});
 			// as this request holds them: the constructor would read the uri once more and cut it to RAW_URI_MAX
@@ -1792,8 +1860,15 @@ export class Facts {
 		return asciiLower(host.slice(0, end));
 	}
 	
-	/** whether the signed-in user has a capability; null when the host cannot say */
+	/**
+	 * Whether the signed-in user has a capability; null when the host cannot say. STAFF is the host's `staff` and never
+	 * its `can`: a host that tells none would answer for a word it does not know, and say no for its administrators
+	 */
 	can(capability) {
+		if (capability === Facts.STAFF) {
+			return this.staff;
+		}
+		
 		return this.#answer(`can:${capability}`, this.#can, capability);
 	}
 	
@@ -6246,12 +6321,12 @@ export class Ruleset {
 			|| Ruleset.decoderOf(step, platforms) !== null;
 	}
 	
-	/** `method`, `path`, a module's own (`rest`, `xmlrpc:0`), or a prefix and a name (`query:file`); the keys targets may name the top level ('') */
+	/** `method`, `path`, `json-values`, a module's own (`rest`, `xmlrpc:0`), or a prefix and a name (`query:file`); the keys targets may name the top level ('') */
 	static targetWellFormed(target, platforms = []) {
 		if (typeof target !== 'string' || Buffer.byteLength(target, 'utf8') > 200) {
 			return false;
 		}
-		if (Ruleset.isFrame(target, platforms) || Ruleset.targetOf(target, platforms) !== null) {
+		if (Ruleset.isFrame(target, platforms) || Ruleset.targetOf(target, platforms) !== null || target === TARGET_JSON_VALUES) {
 			return true;
 		}
 		const at = target.indexOf(':');
@@ -7058,9 +7133,10 @@ static DOOR = '/api/v1/shield';
 	static HEADER_KINDS = 'X-Shield-Kinds';
 	/**
 	 * what this kernel can judge: the door serves only these, and `block` only to a mode-block reader; observe-all: an
-	 * observe never ends judgement; trial: it reads a machine block's `trial` and the payload's `sign_in`
+	 * observe never ends judgement; trial: it reads a machine block's `trial` and the payload's `sign_in`; inside: it
+	 * reads the tests `inside` and `cloud_metadata`; json-values: it reads the target of that name
 	 */
-	static KINDS = 'match,rate,threat,vpatch,mode-block,observe-all,trial,limits,hold';
+	static KINDS = 'match,rate,threat,vpatch,mode-block,observe-all,trial,limits,hold,inside,json-values';
 	/**
 	 * the Sec-Fetch-Site of a request a page of this site sent: the only one a refusal keeps an offer for (#offered()).
 	 * Never `none` — a link opened from a mail app or typed — and never a request without the header
@@ -7092,6 +7168,12 @@ static DOOR = '/api/v1/shield';
 	 * listed address is never refused. A kernel naming neither is served the section as the project's mode says
 	 */
 	static KIND_CALLER_UNKNOWN = 'caller-unknown';
+	/**
+	 * named by a kernel whose host tells which signed-in callers run the site (staffTold()): the door serves it a rule for
+	 * everybody but staff as it stands (`lacks:staff`), a member judged as a visitor is; any other kernel is served that
+	 * rule for callers who are not signed in
+	 */
+	static KIND_STAFF = 'staff';
 	/**
 	 * the reports of match rules and vpatches one request sends at most (#reported()): the counters count every rule,
 	 * and a sender's minute budget for the Shield is shared with the blocks the alarm reads
@@ -7167,6 +7249,8 @@ static DOOR = '/api/v1/shield';
 	#misread = false;
 	/** whether the host tells who is signed in (callerTold()); null = nothing said */
 	#callerTold = null;
+	/** whether the host tells which signed-in callers run the site (staffTold()) */
+	#staffTold = false;
 	/** what the host's setup keeps from the kernel, seen so far (hostSaid()) */
 	#hostWords = new Set();
 	/** the vouches asked whose write waits off the request (vouch()): session key => the second it was asked, in the order asked */
@@ -7238,6 +7322,16 @@ static DOOR = '/api/v1/shield';
 	}
 	
 	/**
+	 * Whether the host tells which signed-in callers run the site (Facts' staff), named at every pull as KIND_STAFF.
+	 * A host adapter sets it when it is built, or when its app first says so
+	 */
+	staffTold(told) {
+		this.#staffTold = told === true;
+		
+		return this;
+	}
+	
+	/**
 	 * Something the host's own setup keeps from the kernel (HOST_WORDS: HOST_BODY_NOT_HANDED where an adapter saw a body
 	 * sent and none handed): the host's log told once per kernel, and every pull after names it (HEADER_HOST). A word
 	 * not in HOST_WORDS is ignored
@@ -7273,13 +7367,14 @@ static DOOR = '/api/v1/shield';
 			.map((rule) => rule.id);
 	}
 	
-	/** what the pull names in X-Shield-Kinds: KINDS, and the caller word when the host said one (callerTold()) */
+	/** what the pull names in X-Shield-Kinds: KINDS, the caller word when the host said one (callerTold()), and KIND_STAFF where it tells its staff (staffTold()) */
 	kinds() {
+		const staff = this.#staffTold ? `,${Kernel.KIND_STAFF}` : '';
 		if (this.#callerTold === null) {
-			return Kernel.KINDS;
+			return Kernel.KINDS + staff;
 		}
 		
-		return Kernel.KINDS + ',' + (this.#callerTold ? Kernel.KIND_CALLER : Kernel.KIND_CALLER_UNKNOWN);
+		return Kernel.KINDS + ',' + (this.#callerTold ? Kernel.KIND_CALLER : Kernel.KIND_CALLER_UNKNOWN) + staff;
 	}
 	
 	/**
@@ -7376,6 +7471,279 @@ static DOOR = '/api/v1/shield';
 		return Kernel.decoyPath(this.key) + suffix;
 	}
 	
+	/** what inside() calls an address: the machine itself, the network around it, or a cloud's own service for its machines */
+	static INSIDE_LOOPBACK = 'loopback';
+	static INSIDE_NETWORK = 'network';
+	static INSIDE_METADATA = 'metadata';
+	/** the names a cloud's metadata service answers by */
+	static METADATA_NAMES = ['metadata', 'metadata.google.internal', 'metadata.goog', 'instance-data', 'instance-data.ec2.internal', 'metadata.tencentyun.com'];
+	/** the addresses outside 169.254.0.0/16 a cloud's own service answers at: Alibaba's, Oracle's, Azure's */
+	static METADATA_ADDRESSES = [1684301000, 3221225664, 2822734096];
+	/** the longest host inside() reads: no name is longer */
+	static INSIDE_HOST_MAX = 255;
+	/** the names that answer the machine's own address, with every name below them */
+	static LOOPBACK_NAMES = ['localhost', 'localtest.me', 'lvh.me', 'vcap.me'];
+	/** the names that answer the address written into the name below them (10.0.0.1.nip.io, app-10-0-0-1.sslip.io) */
+	static WRITTEN_NAMES = ['.nip.io', '.sslip.io', '.xip.io'];
+	/** the endings of the names only an inside network answers */
+	static INSIDE_ENDINGS = ['.local', '.internal', '.localdomain', '.lan', '.home', '.corp', '.intranet', '.svc', '.home.arpa'];
+	/** the schemes beside the web's own that a fetch on a server follows to a host (insideUrl()): an app's own scheme names none */
+	static FETCH_SCHEMES = ['gopher', 'dict', 'ldap', 'ldaps', 'tftp', 'sftp', 'smb', 'telnet'];
+	/** the tests that read the whole of a value whatever their condition names (#passesOnce()) */
+	static WHOLE_TESTS = ['has_markup', 'offsite', 'inside', 'cloud_metadata'];
+	
+	/**
+	 * What kind of inside address a host is, as hostOf() reads one, by its spelling alone: INSIDE_METADATA for a
+	 * cloud's own service for its machines (169.254.0.0/16, METADATA_ADDRESSES, fd00:ec2::/32, METADATA_NAMES),
+	 * INSIDE_LOOPBACK for the machine itself (127.0.0.0/8, 0.0.0.0/8, ::1, ::, localhost and the names that answer
+	 * it), INSIDE_NETWORK for the network around it (10/8, 172.16/12, 192.168/16, 100.64/10, fe80::/10, fc00::/7, a
+	 * name of one label, a name with one of INSIDE_ENDINGS), '' for any other. An IPv4 address is read in every
+	 * spelling a client takes (address4()), an IPv6 one that holds an IPv4 address by that address, a host written
+	 * with percent signs decoded once. No resolver is asked: a public name that answers an inside address is none —
+	 * the PHP twin's
+	 */
+	static inside(host) {
+		const plain = Kernel.#plainHost(String(host));
+		if (plain === '' || plain.length > Kernel.INSIDE_HOST_MAX) {
+			return '';
+		}
+		if (plain[0] === '[') {
+			const groups = plain.endsWith(']') ? Kernel.address6(plain.slice(1, -1)) : null;
+			
+			return groups === null ? '' : Kernel.#inside6(groups);
+		}
+		const address = Kernel.address4(plain);
+		if (address !== null) {
+			return Kernel.#inside4(address);
+		}
+		// a name: letters, digits, dashes and underscores between single dots, and no number last, which a client reads as an address
+		const labels = plain.split('.');
+		if (/^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*$/.test(plain) === false || /^(?:[0-9]+|0x[0-9a-f]*)$/.test(labels[labels.length - 1])) {
+			return '';
+		}
+		if (Kernel.METADATA_NAMES.includes(plain)) {
+			return Kernel.INSIDE_METADATA;
+		}
+		if (Kernel.LOOPBACK_NAMES.some((name) => plain === name || plain.endsWith(`.${name}`))) {
+			return Kernel.INSIDE_LOOPBACK;
+		}
+		const written = Kernel.WRITTEN_NAMES.find((ending) => plain.endsWith(ending));
+		if (written !== undefined) {
+			const named = Kernel.#writtenAddress(plain.slice(0, -written.length));
+			
+			return named === null ? '' : Kernel.#inside4(named);
+		}
+		
+		return labels.length === 1 || Kernel.INSIDE_ENDINGS.some((ending) => plain.endsWith(ending)) ? Kernel.INSIDE_NETWORK : '';
+	}
+	
+	/** inside() for an address as a server hands a caller's, an IPv6 one without its brackets; a text that is no address is none */
+	static insideAddress(ip) {
+		const text = asciiLower(String(ip ?? ''));
+		if (text.includes(':')) {
+			const groups = Kernel.address6(text);
+			
+			return groups === null ? '' : Kernel.#inside6(groups);
+		}
+		const address = text.length > Kernel.INSIDE_HOST_MAX ? null : Kernel.address4(text);
+		
+		return address === null ? '' : Kernel.#inside4(address);
+	}
+	
+	/** a host as a client reads it before it resolves the name: one written with percent signs decoded once, lower case */
+	static #plainHost(host) {
+		return asciiLower(host.includes('%') ? Facts.decodeOnce(host) : host);
+	}
+	
+	/**
+	 * An IPv4 address in lower case in any spelling a client takes, as a number; null for none: one to four parts
+	 * between dots, each decimal, octal behind a 0 or hexadecimal behind 0x, the last filling the bytes the others
+	 * leave (127.1, 0x7f000001, 017700000001, 2130706433) — the PHP twin's
+	 */
+	static address4(text) {
+		const parts = String(text).split('.');
+		if (parts.length > 4) {
+			return null;
+		}
+		const numbers = [];
+		for (const part of parts) {
+			if (/^0x[0-9a-f]{0,8}$/.test(part)) {
+				numbers.push(part.length === 2 ? 0 : Number.parseInt(part.slice(2), 16));
+			} else if (/^0[0-7]{0,11}$/.test(part)) {
+				numbers.push(Number.parseInt(part, 8));
+			} else if (/^[1-9][0-9]{0,9}$/.test(part)) {
+				numbers.push(Number(part));
+			} else {
+				return null;
+			}
+		}
+		const last = numbers.pop();
+		// every part but the last is one byte, and the last fills the bytes left
+		if (numbers.some((number) => number > 255) || last >= 256 ** (4 - numbers.length)) {
+			return null;
+		}
+		
+		return numbers.reduce((address, number, at) => address + number * 256 ** (3 - at), last);
+	}
+	
+	/**
+	 * An IPv6 address in lower case as its eight groups, a zone behind `%` left out; null for none. `::` stands for
+	 * one group or more, and an IPv4 address in four decimal parts may end it (::ffff:10.0.0.1) — the PHP twin's
+	 */
+	static address6(text) {
+		const whole = String(text);
+		const zone = whole.indexOf('%');
+		const bare = zone === -1 ? whole : whole.slice(0, zone);
+		if (bare.length < 2 || bare.length > 45 || /^[0-9a-f:.]+$/.test(bare) === false) {
+			return null;
+		}
+		const halves = bare.split('::');
+		if (halves.length > 2) {
+			return null;
+		}
+		const head = Kernel.#groups6(halves[0], halves.length === 1);
+		const tail = halves.length === 2 ? Kernel.#groups6(halves[1], true) : [];
+		if (head === null || tail === null) {
+			return null;
+		}
+		if (halves.length === 1) {
+			return head.length === 8 ? head : null;
+		}
+		const gap = 8 - head.length - tail.length;
+		
+		return gap < 1 ? null : [...head, ...new Array(gap).fill(0), ...tail];
+	}
+	
+	/** the groups one side of an IPv6 address's `::` holds; `last`: the address ends here, so an IPv4 address may end it. Null for none */
+	static #groups6(half, last) {
+		if (half === '') {
+			return [];
+		}
+		const pieces = half.split(':');
+		const groups = [];
+		for (let at = 0; at < pieces.length; at++) {
+			const piece = pieces[at];
+			if (/^[0-9a-f]{1,4}$/.test(piece)) {
+				groups.push(Number.parseInt(piece, 16));
+				continue;
+			}
+			const four = last && at === pieces.length - 1 ? /^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$/.exec(piece) : null;
+			const bytes = four === null ? [] : four.slice(1).map(Number);
+			if (four === null || bytes.some((byte) => byte > 255)) {
+				return null;
+			}
+			groups.push(bytes[0] * 256 + bytes[1], bytes[2] * 256 + bytes[3]);
+		}
+		
+		return groups;
+	}
+	
+	/** inside() for an IPv4 address as a number */
+	static #inside4(address) {
+		const first = Math.floor(address / 16777216);
+		const second = Math.floor(address / 65536) % 256;
+		if ((first === 169 && second === 254) || Kernel.METADATA_ADDRESSES.includes(address)) {
+			return Kernel.INSIDE_METADATA;
+		}
+		if (first === 127 || first === 0) {
+			return Kernel.INSIDE_LOOPBACK;
+		}
+		const network = first === 10
+			|| (first === 172 && second >= 16 && second <= 31)
+			|| (first === 192 && second === 168)
+			|| (first === 100 && second >= 64 && second <= 127);
+		
+		return network ? Kernel.INSIDE_NETWORK : '';
+	}
+	
+	/**
+	 * inside() for an IPv6 address as its groups: by the IPv4 address it holds where it is one written as IPv6
+	 * (::a.b.c.d, which :: and ::1 are, ::ffff:a.b.c.d, 64:ff9b::a.b.c.d), else by its own range
+	 */
+	static #inside6(groups) {
+		const zeros = (count) => groups.slice(0, count).every((group) => group === 0);
+		const mapped = zeros(5) && groups[5] === 0xffff;
+		const translated = groups[0] === 0x64 && groups[1] === 0xff9b && groups.slice(2, 6).every((group) => group === 0);
+		if (zeros(6) || mapped || translated) {
+			return Kernel.#inside4(groups[6] * 65536 + groups[7]);
+		}
+		// the address range one cloud keeps for its own services
+		if (groups[0] === 0xfd00 && groups[1] === 0xec2) {
+			return Kernel.INSIDE_METADATA;
+		}
+		// fe80::/10 a link's own, fc00::/7 a site's own
+		const network = (groups[0] >= 0xfe80 && groups[0] <= 0xfebf) || (groups[0] >= 0xfc00 && groups[0] <= 0xfdff);
+		
+		return network ? Kernel.INSIDE_NETWORK : '';
+	}
+	
+	/**
+	 * The IPv4 address a name holds before one of WRITTEN_NAMES, as a number; null for none: its last four parts
+	 * between dots or dashes, or eight hexadecimal digits
+	 */
+	static #writtenAddress(head) {
+		const parted = /(?:^|[.-])([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$/.exec(head)
+			?? /(?:^|[.-])([0-9]{1,3})-([0-9]{1,3})-([0-9]{1,3})-([0-9]{1,3})$/.exec(head);
+		if (parted !== null) {
+			const bytes = parted.slice(1).map(Number);
+			
+			return bytes.some((byte) => byte > 255) ? null : bytes[0] * 16777216 + bytes[1] * 65536 + bytes[2] * 256 + bytes[3];
+		}
+		const hex = /(?:^|[.-])([0-9a-f]{8})$/.exec(head);
+		
+		return hex === null ? null : Number.parseInt(hex[1], 16);
+	}
+	
+	/**
+	 * A host as two spellings of one address compare: an IPv4 address by its number, an IPv6 one by its groups, a
+	 * name as it is, a host written with percent signs decoded once
+	 */
+	static hostKey(host) {
+		const plain = Kernel.#plainHost(String(host));
+		if (plain[0] === '[') {
+			const groups = plain.endsWith(']') ? Kernel.address6(plain.slice(1, -1)) : null;
+			
+			return groups === null ? plain : `[${groups.map((group) => group.toString(16)).join(':')}]`;
+		}
+		const address = plain.length > Kernel.INSIDE_HOST_MAX ? null : Kernel.address4(plain);
+		
+		return address === null ? plain : `4:${address}`;
+	}
+	
+	/**
+	 * What kind of inside address (inside()) a value is a URL to, '' for none, read as offsite() reads one: a web
+	 * scheme with or without its slashes, one of FETCH_SCHEMES with them, or two slashes alone. The request's own
+	 * host is none — the PHP twin's
+	 */
+	static insideUrl(url, host) {
+		const stripped = Kernel.#unbroken(String(url));
+		let start = 0;
+		let end = stripped.length;
+		while (start < end && stripped.charCodeAt(start) <= 0x20) {
+			start++;
+		}
+		while (end > start && stripped.charCodeAt(end - 1) <= 0x20) {
+			end--;
+		}
+		const cleaned = stripped.slice(start, end);
+		const scheme = /^([a-zA-Z][a-zA-Z0-9+.\-]*):([\s\S]*)$/.exec(cleaned);
+		let authority = null;
+		if (scheme !== null) {
+			const name = asciiLower(scheme[1]);
+			if (SPECIAL_SCHEMES.includes(name)) {
+				authority = scheme[2].replace(/^[\/\\]+/, '');
+			} else if (Kernel.FETCH_SCHEMES.includes(name) && /^[\/\\]{2}/.test(scheme[2])) {
+				// two slashes open the authority and no more: a third begins the path
+				authority = scheme[2].slice(2);
+			}
+		} else if (/^[\/\\]{2}/.test(cleaned)) {
+			authority = cleaned.replace(/^[\/\\]+/, '');
+		}
+		const found = authority === null ? '' : Kernel.#authorityHost(authority);
+		
+		return found === '' || found === host ? '' : Kernel.inside(found);
+	}
+	
 	/** the host a URL names, as #authorityHost() reads one: a URL with a web scheme, or one that begins with two slashes; '' for anything else */
 	static urlHost(url) {
 		const stripped = Kernel.#unbroken(String(url));
@@ -7398,11 +7766,12 @@ static DOOR = '/api/v1/shield';
 	 * is how many character references the request's pass may still decode (markup()); without it a value alone is
 	 * read whole
 	 */
-	static markOf(value, host, seen = null) {
+	static markOf(value, host, seen = null, roles = null) {
 		const text = value.length > Armed.VALUE_BYTES ? value.slice(0, Armed.VALUE_BYTES) : value;
+		const role = roles === null ? '' : Kernel.roleClaimed(text, roles);
 		// most values hold none of the bytes a mark is written with
 		if (Armed.MARK_BYTES.test(text) === false) {
-			return null;
+			return role === '' ? null : {kinds: [Armed.MARK_ROLE], value, host: '', asked: 0, role};
 		}
 		const kinds = [];
 		if (/['"]/.test(text) && Armed.SQL_WORD.test(text)) {
@@ -7432,8 +7801,46 @@ static DOOR = '/api/v1/shield';
 		if (named !== '') {
 			kinds.push(Armed.MARK_HOST);
 		}
+		if (role !== '') {
+			kinds.push(Armed.MARK_ROLE);
+		}
 		
-		return kinds.length === 0 ? null : {kinds, value, host: named, asked};
+		return kinds.length === 0 ? null : {kinds, value, host: named, asked, ...(role === '' ? {} : {role})};
+	}
+	
+	/**
+	 * Whether a host a request named is one the inside witness speaks for once the app's call to it went out (Armed's
+	 * reached()): an inside address, unless the caller's own address is one too — a caller in the network names its
+	 * neighbours honestly
+	 */
+	static insideNamed(host, ip) {
+		return Kernel.inside(host) !== '' && Kernel.insideAddress(ip) === '';
+	}
+	
+	/**
+	 * The role a value claims, of the roles a host told (Facts.rolesOf()): the name the value is, blanks around it
+	 * passed over, or the one a `role… :` or `role… =` inside it is followed by; '' for none. Names are read without
+	 * case, ASCII only
+	 */
+	static roleClaimed(text, roles) {
+		if (text.length <= roles.longest + Armed.ROLE_BLANKS) {
+			let from = 0;
+			let to = text.length;
+			while (from < to && Facts.HOST_BLANKS.includes(text[from])) {
+				from++;
+			}
+			while (to > from && Facts.HOST_BLANKS.includes(text[to - 1])) {
+				to--;
+			}
+			const alone = asciiLower(text.slice(from, to));
+			if (roles.names.includes(alone)) {
+				return alone;
+			}
+		}
+		// a claim is written with one of the two
+		const found = text.includes(':') || text.includes('=') ? roles.claim.exec(text) : null;
+		
+		return found === null ? '' : asciiLower(found[1]);
 	}
 	
 	/**
@@ -7445,7 +7852,8 @@ static DOOR = '/api/v1/shield';
 	 * engine lists whole before its first key is read, a hundred thousand fields in 20 ms: it is looked at unless
 	 * the request declares more than Armed.FORM_MAX bytes or sends a body of no declared length
 	 * (Transfer-Encoding, or HTTP/2, which needs none and is known by its pseudo-headers), so a listing
-	 * stays under the fields that many bytes can name. Refuses and changes nothing
+	 * stays under the fields that many bytes can name. Where the host told its administrators' roles (Facts' roles), a
+	 * value or a key that names one is a mark too. Refuses and changes nothing
 	 */
 	static marksOf(facts) {
 		const declared = facts.bodyBytes();
@@ -7467,7 +7875,7 @@ static DOOR = '/api/v1/shield';
 		const seen = {values: 0, visits: 0, references: Armed.REFERENCES_MAX};
 		for (const [bag, fields] of Object.entries(bags)) {
 			if (typeof fields === 'object' && fields !== null) {
-				Kernel.#marksIn(bag, fields, '', 1, host, marks, seen);
+				Kernel.#marksIn(bag, fields, '', 1, host, marks, seen, facts.roles);
 			}
 		}
 		
@@ -7478,9 +7886,10 @@ static DOOR = '/api/v1/shield';
 	 * marksOf() for one bag or a list nested in it: every string value of at least Armed.NEEDLE_MIN bytes, named
 	 * `bag:key.key`, the name kept only in the shape a report may carry (Armed.PARAM), else `?`. `seen.visits` counts
 	 * every element looked at, in every bag of the request, and `seen.references` is how many character
-	 * references the pass may still decode (markup())
+	 * references the pass may still decode (markup()). A key that is one of `roles` claims the role whatever its
+	 * value, a short one too: `capabilities[administrator]=1`
 	 */
-	static #marksIn(bag, fields, name, depth, host, marks, seen) {
+	static #marksIn(bag, fields, name, depth, host, marks, seen, roles = null) {
 		// key by key: a bag of a hundred thousand fields is left at the cap, never listed whole
 		for (const key in fields) {
 			if (Object.hasOwn(fields, key) === false) {
@@ -7495,18 +7904,22 @@ static DOOR = '/api/v1/shield';
 			const value = fields[key];
 			if (typeof value === 'object' && value !== null) {
 				if (depth < Armed.DEPTH) {
-					Kernel.#marksIn(bag, value, name === '' ? key : `${name}.${key}`, depth + 1, host, marks, seen);
+					Kernel.#marksIn(bag, value, name === '' ? key : `${name}.${key}`, depth + 1, host, marks, seen, roles);
 				}
 				continue;
 			}
+			const keyed = roles !== null && key.length <= roles.longest && roles.names.includes(asciiLower(key)) ? asciiLower(key) : '';
 			// a longer value is cut before it is turned into bytes: one character past the bytes read, so the cut splits no
 			// character among them, and the value still counts as too long to be looked for whole
 			const bytes = typeof value === 'string' ? toBytes(value.length > Armed.VALUE_BYTES ? value.slice(0, Armed.VALUE_BYTES + 1) : value) : '';
-			if (bytes.length < Armed.NEEDLE_MIN) {
+			if (bytes.length < Armed.NEEDLE_MIN && keyed === '') {
 				continue;
 			}
 			seen.values++;
-			const mark = Kernel.markOf(bytes, host, seen);
+			const read = bytes.length < Armed.NEEDLE_MIN ? null : Kernel.markOf(bytes, host, seen, roles);
+			// the key's claim beside what the value carries, or alone
+			const mark = keyed === '' || read?.role !== undefined ? read
+				: {kinds: [...(read?.kinds ?? []), Armed.MARK_ROLE], value: bytes, host: read?.host ?? '', asked: read?.asked ?? 0, role: keyed};
 			if (mark !== null) {
 				// the name is built for a marked value alone
 				const path = name === '' ? key : `${name}.${key}`;
@@ -7534,20 +7947,23 @@ static DOOR = '/api/v1/shield';
 	
 	/**
 	 * The request armed, after it was judged: an Armed for the host's witnesses to speak to, or null. Armed is a
-	 * request that was not refused, from a caller the host knows is not signed in, that matched a watching rule or
-	 * carries a mark (marksOf()). Null too where nothing could be reported: no active consent, no reporter. Judges
-	 * and refuses nothing; never throws. `started` is when the request began, in milliseconds
+	 * request that was not refused, from a caller the host knows is not signed in, or is signed in and no staff (a
+	 * member: Facts' staff false), that matched a watching rule or carries a mark (marksOf()). Null too where nothing
+	 * could be reported: no active consent, no reporter. Judges and refuses nothing; never throws. `started` is when
+	 * the request began, in milliseconds
 	 */
 	arm(facts, consent, verdict, started = null) {
 		try {
 			const silent = consent?.active?.() !== true || this.reporter === null;
-			if (silent || facts.callerKnown === false || facts.authed || verdict.isBlock()) {
+			// a signed-in caller the host does not call a member is trusted, as before it told any
+			const trusted = facts.authed && facts.staff !== false;
+			if (silent || facts.callerKnown === false || trusted || verdict.isBlock()) {
 				return null;
 			}
 			const rules = Kernel.#watching(verdict);
 			const marks = Kernel.marksOf(facts);
 			
-			return rules.length === 0 && marks.length === 0 ? null : new Armed(marks, rules, started ?? Date.now());
+			return rules.length === 0 && marks.length === 0 ? null : new Armed(marks, rules, started ?? Date.now(), facts.authed, facts.ip);
 		} catch (error) {
 			this.#log(`arm failed: ${error?.message}`);
 			
@@ -7559,7 +7975,9 @@ static DOOR = '/api/v1/shield';
 	 * What the witnesses of an armed request saw, reported once through the host's sender as Armed.KIND. A witness
 	 * goes out once an hour for the same parameters and address and Armed.PER_HOUR times an hour in all, and
 	 * Armed.PER_MINUTE reports a minute leave the process; a witness past its cap is left out, and a request none is
-	 * left of is not reported. Whether a report went out; never throws
+	 * left of is not reported. A request reported before (a witness spoke after its answer: Armed's later()) is
+	 * reported again only for what is new, and what was told rides along without a cap. Whether a report went out;
+	 * never throws
 	 */
 	landed(armed, facts, now = Math.floor(Date.now() / 1000)) {
 		if (this.reporter === null || armed.spoke() === false) {
@@ -7567,6 +7985,9 @@ static DOOR = '/api/v1/shield';
 		}
 		try {
 			for (const witness of armed.witnesses()) {
+				if (armed.told(witness)) {
+					continue;
+				}
 				const same = `landed:${createHash('sha256').update(`${facts.ip}|${armed.keyed(witness)}`, 'latin1').digest('hex').slice(0, 24)}`;
 				const hour = `landed:${witness}:${Math.floor(now / Armed.HOUR)}`;
 				// the same sight first, read alone: a repeat spends none of the hour's reports. A sight is kept only once it
@@ -7578,10 +7999,11 @@ static DOOR = '/api/v1/shield';
 					armed.drop(witness);
 				}
 			}
-			if (armed.spoke() === false || this.storeTier.within(`landed:${Math.floor(now / 60)}`, Armed.PER_MINUTE, 60, now) === false) {
+			if (armed.news() === false || this.storeTier.within(`landed:${Math.floor(now / 60)}`, Armed.PER_MINUTE, 60, now) === false) {
 				return false;
 			}
 			this.reporter(Armed.KIND, Armed.MESSAGE, {...armed.extra(), ...Kernel.#requestOf(facts)});
+			armed.sent();
 			
 			return true;
 		} catch (error) {
@@ -7641,7 +8063,8 @@ static DOOR = '/api/v1/shield';
 			if (fault !== null) {
 				this.#log(`hold: a pattern of the site's own failed, nothing is asked: ${fault}`);
 			}
-			const extra = {why, armed: armed.extra().armed, authed: false};
+			// who sent it, as a landed report says it: a caller not signed in, or a member
+			const extra = {why, armed: armed.extra().armed, authed: armed.member(), ...(armed.member() ? {member: true} : {})};
 			const question = own === null ? null : this.#questionOf(armed, facts, why, extra.armed.rules, now, own);
 			// not asked: the hold is off here, no marked value may be sent, or a pattern of the site's own failed
 			if (question === null) {
@@ -7713,7 +8136,7 @@ static DOOR = '/api/v1/shield';
 	 */
 	#questionOf(armed, facts, why, rules, now, own) {
 		try {
-			const write = () => Hold.question(facts, why, {rules, marks: armed.asked(own)}, randomBytes(16).toString('hex'), now, own);
+			const write = () => Hold.question(facts, why, {rules, marks: armed.asked(own)}, randomBytes(16).toString('hex'), now, own, armed.member());
 			
 			return own.names.length + own.texts.length === 0 ? write() : Hold.bounded(write);
 		} catch (error) {
@@ -8800,7 +9223,15 @@ static DOOR = '/api/v1/shield';
 	
 	/** judge, count, report — the adapter turns a block into its own 403 or 429 */
 	handle(facts, consent, now = Math.floor(Date.now() / 1000)) {
-		const verdict = this.judge(facts, consent, now);
+		return this.settle(this.judge(facts, consent, now), facts, consent, now);
+	}
+	
+	/**
+	 * A verdict counted and reported and the request's evidence tallied: what handle() does once judge() has spoken.
+	 * For an adapter that judges a request twice (rejudge()) and settles it once, with the verdict that stands — the
+	 * PHP twin's settle()
+	 */
+	settle(verdict, facts, consent, now = Math.floor(Date.now() / 1000)) {
 		if (verdict.isPass() === false) {
 			this.count(verdict, now);
 			this.report(verdict, facts, now);
@@ -9385,7 +9816,8 @@ static DOOR = '/api/v1/shield';
 	static secretTarget(target) {
 		const at = target.indexOf(':');
 		if (at === -1) {
-			return false;
+			// every value of a body, a password's among them
+			return target === TARGET_JSON_VALUES;
 		}
 		const name = target.slice(at + 1);
 		const prefix = target.slice(0, at);
@@ -10050,7 +10482,8 @@ static DOOR = '/api/v1/shield';
 	/** whether a vpatch reads a wildcard: a target or a decode step naming `*`, or a bracket left empty (`a[]`) — the PHP twin's */
 	static #walksWildcard(rule) {
 		return (rule.conditions ?? []).some((entry) => (Object.hasOwn(entry ?? {}, GROUP_ANY) ? entry[GROUP_ANY] : [entry])
-			.some((member) => [String(member?.target ?? ''), ...(member?.decode ?? []).map(String)].some((name) => name.includes('*') || name.includes('[]'))));
+			.some((member) => [String(member?.target ?? ''), ...(member?.decode ?? []).map(String)]
+				.some((name) => name.includes('*') || name.includes('[]') || name === TARGET_JSON_VALUES)));
 	}
 	
 	/**
@@ -10641,6 +11074,10 @@ static DOOR = '/api/v1/shield';
 		if (target === 'path') {
 			return Kernel.#pathValues(facts, true);
 		}
+		if (target === TARGET_JSON_VALUES) {
+			// walked once a request, whichever rules name it; a copy, as the caller may change it
+			return [...facts.kept('jsonValues', () => Kernel.jsonValues(facts))];
+		}
 		const platform = Ruleset.targetOf(target, facts.platforms);
 		if (platform !== null) {
 			// read once per request: WordPress's routes are read off every spelling of the URI, for each rule that names one; a copy, as the caller may change it
@@ -11024,6 +11461,26 @@ static DOOR = '/api/v1/shield';
 	}
 	
 	/**
+	 * The json-values target's values (TARGET_JSON_VALUES): every scalar of the JSON body as the json: target reads
+	 * one, in the document's order, JSON_VALUES_READ at most; a document that is one string is that string. A body the
+	 * kernel did not read whole has no document (Facts' json), so it gives none — the PHP twin's
+	 *
+	 * @returns {string[]}
+	 */
+	static jsonValues(facts) {
+		const json = facts.json;
+		if (typeof json === 'string') {
+			return [toBytes(json)];
+		}
+		const values = [];
+		if (json !== null && typeof json === 'object') {
+			Kernel.#leaves(json, values, JSON_VALUES_READ);
+		}
+		
+		return values;
+	}
+	
+	/**
 	 * A json: target's values, walked once a request whichever rules name it: a document within JSON_CAP is walked
 	 * whole — the PHP twin's
 	 *
@@ -11361,16 +11818,16 @@ static DOOR = '/api/v1/shield';
 	}
 	
 	/**
-	 * passes(), where a test reads the whole of a long value whatever its condition names (`has_markup`, `offsite`):
-	 * answered once per request for a value past REGEX_SUBJECT_CAP, however many rules ask, keyed by the value itself,
-	 * past HASHED_MAX by its length (#keptAnswer()) — the PHP twin's passesOnce()
+	 * passes(), where a test reads the whole of a long value whatever its condition names (WHOLE_TESTS): answered
+	 * once per request for a value past REGEX_SUBJECT_CAP, however many rules ask, keyed by the value itself, past
+	 * HASHED_MAX by its length (#keptAnswer()) — the PHP twin's passesOnce()
 	 */
 	static #passesOnce(test, value, condition, facts) {
 		const host = facts.host();
-		if ((test !== 'has_markup' && test !== 'offsite') || value.length <= REGEX_SUBJECT_CAP) {
+		if (Kernel.WHOLE_TESTS.includes(test) === false || value.length <= REGEX_SUBJECT_CAP) {
 			return Kernel.passes(test, value, condition, host);
 		}
-		const answers = facts.keptShared(`passesOnce:${test}:${test === 'offsite' ? host : ''}`, () => new Map());
+		const answers = facts.keptShared(`passesOnce:${test}:${test === 'has_markup' ? '' : host}`, () => new Map());
 		
 		return Kernel.#keptAnswer(answers, value, () => Kernel.passes(test, value, condition, host));
 	}
@@ -11441,6 +11898,11 @@ static DOOR = '/api/v1/shield';
 			case 'not_regex': return Kernel.#regexes(String(expected ?? ''), value, ci) === false;
 			// the value as given, or once percent-decoded, as an app that decodes it again would follow it
 			case 'offsite': return Kernel.offsite(value, host) || Kernel.offsite(Facts.decodeOnce(value), host);
+			// any inside address for a rule aimed at one parameter; a cloud's own service alone for a rule that reads them all, as a
+			// sign-in's return address or the page a visitor came from honestly names the machine itself or a network's own host
+			case 'inside': return Kernel.insideUrl(value, host) !== '' || Kernel.insideUrl(Facts.decodeOnce(value), host) !== '';
+			case 'cloud_metadata':
+				return Kernel.insideUrl(value, host) === Kernel.INSIDE_METADATA || Kernel.insideUrl(Facts.decodeOnce(value), host) === Kernel.INSIDE_METADATA;
 			// an integer, optionally signed
 			case 'numeric': return /^[+-]?[0-9]+$/.test(value);
 			case 'not_numeric': return /^[+-]?[0-9]+$/.test(value) === false;
@@ -13087,22 +13549,30 @@ export function fetchOf(headers) {
  * request. A kernel without a sender, or a response that is no emitter, reports at once, as handle() does
  */
 function handled(kernel, facts, consent, res, traceparent) {
+	return reporting(kernel, facts, res, () => traceOf(traceparent) ?? randomBytes(16).toString('hex'), () => kernel.handle(facts, consent));
+}
+
+/**
+ * `work` run with the kernel's reports held until `res` is done (deferred()) and then handed to its sender, as
+ * handled() says. `trace` gives the request's trace id, asked only where something was reported
+ */
+function reporting(kernel, facts, res, trace, work) {
 	const report = kernel.reporter;
 	if (typeof report !== 'function' || typeof res?.once !== 'function') {
-		return kernel.handle(facts, consent);
+		return work();
 	}
 	const held = [];
-	// handle() runs synchronously: no other request reports while the collector stands in
+	// `work` runs synchronously: no other request reports while the collector stands in
 	kernel.reporter = (kind, message, extra) => {
 		held.push([kind, message, extra]);
 	};
 	try {
-		return kernel.handle(facts, consent);
+		return work();
 	} finally {
 		kernel.reporter = report;
 		// a request nothing reported costs no listener
 		if (held.length > 0) {
-			deferred(report, held, res, traceOf(traceparent) ?? randomBytes(16).toString('hex'), fetchOf(facts.headers));
+			deferred(report, held, res, trace(), fetchOf(facts.headers));
 		}
 	}
 }
@@ -13135,6 +13605,12 @@ function deferred(report, held, res, traceId, fetch = {}) {
 		}
 	};
 	try {
+		// an answer that is done says its status now: a request settled after it (lookKept()) waits for nothing
+		if (res.writableFinished === true || res.destroyed === true) {
+			send();
+			
+			return;
+		}
 		res.once('finish', send);
 		res.once('close', send);
 		// unref()ed: a process that is done never waits for a report
@@ -13318,9 +13794,10 @@ const unhanded = (kernel, headers, handed) => {
  * request is served as if the Shield were not there — then the request's facts built (`build`), then judged
  * (handled()). A throw while building them is a request the kernel could not read: refused where a blocking rule may
  * hold (Kernel's unreadable()); a throw while judging is the kernel's own, served as the judge serves one (a pass).
- * `seen` takes the facts and the consent the request was judged by
+ * `seen` takes the facts and the consent the request was judged by. Without `settles` the request is judged and
+ * nothing is counted or reported: the first look of a request judged twice, which lookKept() settles
  */
-function verdictOf(kernel, consent, host, build, res, traceparent, seen = null) {
+function verdictOf(kernel, consent, host, build, res, traceparent, seen = null, settles = true) {
 	let decided;
 	try {
 		decided = typeof consent === 'function' ? consent(host) : consent;
@@ -13339,7 +13816,7 @@ function verdictOf(kernel, consent, host, build, res, traceparent, seen = null) 
 		seen.consent = decided;
 	}
 	try {
-		return handled(kernel, facts, decided, res, traceparent);
+		return settles ? handled(kernel, facts, decided, res, traceparent) : kernel.judge(facts, decided);
 	} catch {
 		// fail open: served as if the shield were not there
 		return null;
@@ -13374,82 +13851,132 @@ let listening = false;
  * (`armedNow()?.statement(sql)`), a URL it asks for by a client the runtime does not announce (fetched()), a change
  * of its users or its sign-up (user()). null while nothing is armed
  */
-export const armedNow = () => serving.getStore() ?? null;
+export const armedNow = () => armedOf();
+
+/** the Armed of the request the running code serves: the store itself, or the one a request judged twice keeps in its slot (shieldAgain()) */
+const armedOf = () => {
+	const store = serving.getStore();
+	
+	return store instanceof Armed ? store : store?.armed ?? null;
+};
+
+/** the outgoing requests an armed request made for a host it named, until the runtime says they went out (listen()) */
+const calls = new WeakMap();
 
 /**
- * The fetch witness: the runtime's own channels for an outgoing request, node:http's and fetch's, listened to from
- * the first armed request that names a host. A request made while no armed request is served tells nothing
+ * The fetch witness and the inside one: the runtime's own channels for an outgoing request, node:http's and fetch's,
+ * listened to from the first armed request that names a host. The fetch witness hears a request as it is made, the
+ * inside one once it went out: an answer came, one that is no HTTP did, or fetch sent it on a connection. A request
+ * made while no armed request is served tells nothing
  */
 const listen = () => {
 	if (listening) {
 		return;
 	}
 	listening = true;
-	const told = (url) => {
+	const told = (request, url) => {
 		try {
-			serving.getStore()?.fetched(url());
+			const armed = armedOf();
+			const named = armed === null ? '' : url();
+			// kept by the request itself: the runtime's later word comes outside the code that made it
+			if (armed !== null && armed.fetched(named) === true && request !== null && typeof request === 'object') {
+				calls.set(request, {armed, url: named});
+			}
+		} catch {
+			// a witness never breaks a fetch
+		}
+	};
+	const out = (request) => {
+		try {
+			const call = request !== null && typeof request === 'object' ? calls.get(request) : undefined;
+			if (call !== undefined) {
+				calls.delete(request);
+				call.armed.reached?.(call.url);
+			}
 		} catch {
 			// a witness never breaks a fetch
 		}
 	};
 	try {
 		diagnostics.channel('http.client.request.start').subscribe(({request} = {}) => {
-			told(() => `${request?.protocol ?? 'http:'}//${request?.host ?? ''}`);
+			const host = String(request?.host ?? '');
+			// an IPv6 address is handed bare
+			told(request, () => `${request?.protocol ?? 'http:'}//${host.includes(':') && host[0] !== '[' ? `[${host}]` : host}`);
+		});
+		diagnostics.channel('http.client.response.finish').subscribe(({request} = {}) => out(request));
+		// an answer the parser refused is one a service that speaks no HTTP gave: the call reached it
+		diagnostics.channel('http.client.request.error').subscribe(({request, error} = {}) => {
+			if (String(error?.code ?? '').startsWith('HPE_')) {
+				out(request);
+			}
 		});
 		diagnostics.channel('undici:request:create').subscribe(({request} = {}) => {
-			told(() => String(request?.origin ?? ''));
+			told(request, () => String(request?.origin ?? ''));
 		});
+		diagnostics.channel('undici:client:sendHeaders').subscribe(({request} = {}) => out(request));
 	} catch {
-		// a runtime without the channels: the fetch witness stays silent
+		// a runtime without the channels: the witnesses stay silent
 	}
 };
+
+/** the answers whose writer an armed request hears (hearing()) */
+const heard = new WeakSet();
+
+/**
+ * What the runtime does for an armed request's witnesses, set up for what the request wants now: the fetch witness
+ * (listen()), and the answer's writer where the content witness can speak, which hears each piece and hands it on as
+ * it came. Called again for a request a second look found more marks in (Armed's join()): what is set up stays
+ */
+function hearing(armed, res) {
+	if (armed.wants(Armed.FETCH)) {
+		listen();
+	}
+	const hears = armed.wants(Armed.CONTENT) && typeof res.write === 'function' && typeof res.end === 'function';
+	if (hears === false || heard.has(res)) {
+		return;
+	}
+	heard.add(res);
+	const {write, end} = res;
+	const hear = (piece) => {
+		try {
+			if (typeof piece === 'string' || piece instanceof Uint8Array) {
+				armed.heard(piece);
+			}
+		} catch {
+			// a witness never breaks the answer
+		}
+	};
+	res.write = function(piece, ...rest) {
+		hear(piece);
+		
+		return write.call(this, piece, ...rest);
+	};
+	res.end = function(piece, ...rest) {
+		hear(piece);
+		
+		return end.call(this, piece, ...rest);
+	};
+}
 
 /**
  * The witnesses of a request the kernel armed, on a response that says when it is done: the answer's writer, where
  * the content witness can speak, hears each piece and hands it on as it came; when the answer is finished, or the
  * visitor left, the time is read and what the witnesses saw is reported once (Kernel's landed()), with the status
- * the site answered. Never throws
+ * the site answered. A witness that speaks after that is reported too, for a while (Armed's later()). Never throws
  */
 function witnessed(kernel, armed, facts, res) {
-	const hears = armed.wants(Armed.CONTENT) && typeof res.write === 'function' && typeof res.end === 'function';
-	if (hears) {
-		const {write, end} = res;
-		const hear = (piece) => {
-			try {
-				if (typeof piece === 'string' || piece instanceof Uint8Array) {
-					armed.heard(piece);
-				}
-			} catch {
-				// a witness never breaks the answer
-			}
-		};
-		res.write = function(piece, ...rest) {
-			hear(piece);
-			
-			return write.call(this, piece, ...rest);
-		};
-		res.end = function(piece, ...rest) {
-			hear(piece);
-			
-			return end.call(this, piece, ...rest);
-		};
-	}
-	if (armed.wants(Armed.FETCH)) {
-		listen();
-	}
+	hearing(armed, res);
 	let done = false;
-	const close = () => {
-		if (done) {
-			return;
-		}
-		done = true;
+	const tell = (first) => {
 		const report = kernel.reporter;
 		try {
-			if (hears) {
+			if (first && heard.has(res)) {
 				// an answer that names no type is read as a page
 				armed.answered(/html/i.test(String(res.getHeader?.('content-type') ?? 'html')));
 			}
-			armed.took();
+			if (first) {
+				armed.took();
+			}
 			if (armed.spoke() === false || typeof report !== 'function') {
 				return;
 			}
@@ -13468,6 +13995,18 @@ function witnessed(kernel, armed, facts, res) {
 			kernel.reporter = report;
 		}
 	};
+	const close = () => {
+		if (done) {
+			return;
+		}
+		done = true;
+		tell(true);
+		try {
+			armed.later?.(() => tell(false));
+		} catch {
+			// a kernel without late reports: the one report stands
+		}
+	};
 	res.once('finish', close);
 	res.once('close', close);
 }
@@ -13478,9 +14017,10 @@ function witnessed(kernel, armed, facts, res) {
  * that says when it is done. An armed request's chain runs with its Armed as the serving one (armedNow()); any other
  * runs as it would without the Shield. Where the kernel holds the request and asks (Kernel's hold()), the chain
  * waits for the answer and `refuse` ends the request on a refusal. What `run` returns; a throw of the watch's own
- * serves the request unwatched
+ * serves the request unwatched. A request judged twice runs in its `slot`, armed or not: its second look arms it
+ * there (shieldAgain())
  */
-function watched(kernel, seen, verdict, told, res, run, refuse, fail = null) {
+function watched(kernel, seen, verdict, told, res, run, refuse, fail = null, slot = null) {
 	let armed = null;
 	let asking = null;
 	try {
@@ -13493,16 +14033,23 @@ function watched(kernel, seen, verdict, told, res, run, refuse, fail = null) {
 		asking = null;
 	}
 	const go = () => {
-		if (armed === null) {
-			return run();
-		}
+		let watching = armed;
 		try {
-			witnessed(kernel, armed, seen.facts, res);
+			if (watching !== null) {
+				witnessed(kernel, watching, seen.facts, res);
+			}
 		} catch {
-			return run();
+			watching = null;
+		}
+		if (slot !== null) {
+			slot.armed = watching;
+			// one question a request: the second look asks none where this one did
+			slot.held = watching !== null;
+			
+			return serving.run(slot, run);
 		}
 		
-		return serving.run(armed, run);
+		return watching === null ? run() : serving.run(watching, run);
 	};
 	// a question was put: the chain waits for its answer, and only a refusal ends the request here
 	if (asking !== null && typeof asking.then === 'function') {
@@ -13516,23 +14063,231 @@ function watched(kernel, seen, verdict, told, res, run, refuse, fail = null) {
 }
 
 /**
+ * The caller as Facts take one: what the app told a second look (`told`: authed, user and session as values, can and
+ * nonce as the kernel asks them) where it said so, else the adapter's own options (`own`, each a function of the
+ * host's request). For an adapter that judges a request twice (`later`) also whether either says who is signed in: a
+ * first look without `authed` holds what depends on the caller for the second
+ */
+const toldCaller = (host, own, told, later) => {
+	const says = typeof told?.authed === 'boolean';
+	
+	return {
+		can: typeof told?.can === 'function' ? told.can : (own.can ? (capability) => own.can(host, capability) : null),
+		nonce: typeof told?.nonce === 'function' ? told.nonce : (own.nonce ? (action, value) => own.nonce(host, action, value) : null),
+		authed: says ? told.authed : (own.authed ? asked(() => own.authed(host), false) === true : false),
+		...(later ? {callerKnown: says || typeof own.authed === 'function'} : {}),
+		// whether the session cookie signed the caller in, not a token: only such a caller confirms a step back (Kernel's stepBack()); no
+		// browser session is named (who), so a request handed here keeps no offer
+		session: typeof told?.session === 'boolean' ? told.session : (own.session ? asked(() => own.session(host), null) === true : null),
+		// Facts decides what is a user
+		user: told?.user !== undefined && told?.user !== null ? told.user : (own.user ? asked(() => own.user(host), '') : ''),
+		// only a boolean says it (Facts' staff)
+		staff: typeof told?.staff === 'boolean' ? told.staff : (own.staff ? asked(() => own.staff(host), null) : null),
+	};
+};
+
+/** what a request's first look left for its second (shieldAgain()), by the Node request it came in */
+const looks = new WeakMap();
+
+/**
+ * A request judged twice (`later` on koaShield() and expressShield()), after its first look: what the second needs —
+ * the kernel, the first verdict, `build` for the request's facts as the app has them then, `refuse` for a refusal —
+ * and the one settling of the request (Kernel's settle()), by the verdict that stands: this look's where it refuses,
+ * the second look's where one comes, else this look's once the answer is done. `slot` is what the request's chain
+ * runs in (watched()). Null for a request the adapter could not read or judge
+ */
+function lookKept(kernel, req, res, seen, first, build, refuse, traceparent) {
+	if (seen.facts === undefined || first === null || first === undefined) {
+		return null;
+	}
+	let trace = null;
+	const look = {
+		kernel, res, seen, first, build, refuse,
+		slot: {armed: null, held: false},
+		settled: false,
+		settle: (verdict, facts) => {
+			if (look.settled) {
+				return;
+			}
+			look.settled = true;
+			try {
+				trace ??= traceOf(traceparent) ?? randomBytes(16).toString('hex');
+				reporting(kernel, facts, res, () => trace, () => kernel.settle(verdict, facts, seen.consent));
+			} catch {
+				// counting and reporting are best-effort
+			}
+		},
+	};
+	// a refusal is settled now, and no second look follows one
+	if (first.isBlock()) {
+		look.settle(first, seen.facts);
+		
+		return look;
+	}
+	const end = () => look.settle(first, seen.facts);
+	try {
+		looks.set(req, look);
+		res.once('finish', end);
+		res.once('close', end);
+	} catch {
+		// a request or a response that keeps nothing: no second look finds it
+		end();
+	}
+	
+	return look;
+}
+
+/**
+ * A request's second look, for a host whose Shield judges twice (`later` on koaShield() or expressShield()): the app
+ * calls it where it knows who the caller is and has the body parsed — its guard, a route, the resolver of a GraphQL
+ * operation. `host` is Koa's ctx or Express's req; `told` what the app knows now: `authed` (true or false; left out,
+ * the first look's answer stands), `user`, `session`, `staff` (true or false: whether the signed-in user is one of
+ * the people who run the app), and `can` and `nonce` as the kernel asks them
+ * ((capability) => boolean|null, (action, value) => boolean|null). The request is read again as the app has it now,
+ * judged again (Kernel's rejudge(): a rate rule counts it once), settled, and armed for the witnesses where the
+ * kernel arms it; a request held for a question waits for its answer.
+ *
+ * Without `run`: true where the request was refused — the answer is written, 403 or 429, and the app ends the
+ * request — else false; a promise of either where a question was put. With `run`, the rest of the chain: what it
+ * returns, undefined after a refusal. A request the first look did not keep, one settled already (a second call, an
+ * answer that is done) and a look that throws change nothing: fails open
+ */
+export function shieldAgain(host, told = {}, run = null) {
+	const serve = () => (typeof run === 'function' ? run() : false);
+	let look = null;
+	try {
+		look = looks.get(host?.req ?? host) ?? null;
+	} catch {
+		look = null;
+	}
+	if (look === null || look.settled) {
+		return serve();
+	}
+	const {kernel, seen, res, slot} = look;
+	let verdict;
+	let facts;
+	try {
+		facts = look.build(told !== null && typeof told === 'object' ? told : {});
+		// an app that says who its staff is: the pull names it from now on
+		if (typeof told?.staff === 'boolean') {
+			kernel.staffTold?.(true);
+		}
+		verdict = kernel.rejudge(look.first, facts, seen.consent);
+	} catch {
+		// the first look's verdict stands, settled once the answer is done
+		return serve();
+	}
+	look.settle(verdict, facts);
+	// the decoy and the witnesses read the request as the app told it
+	seen.facts = facts;
+	const refusedBy = (refusal) => {
+		if (refusal?.isBlock?.() !== true) {
+			return false;
+		}
+		look.refuse(refusal);
+		
+		return true;
+	};
+	if (refusedBy(verdict)) {
+		return typeof run === 'function' ? undefined : true;
+	}
+	let asking = null;
+	try {
+		const armed = typeof kernel.arm === 'function' && typeof res?.once === 'function' ? kernel.arm(facts, seen.consent, verdict) : null;
+		if (slot.armed === null && armed !== null) {
+			witnessed(kernel, armed, facts, res);
+			slot.armed = armed;
+		} else if (slot.armed !== null && armed !== null) {
+			// armed at the first look, which knew the caller: what the body carries joins it
+			slot.armed.join(armed);
+			hearing(slot.armed, res);
+		} else if (slot.armed !== null) {
+			// told now that a caller the site trusts sent it: signed in, and no member
+			slot.armed.disarm();
+			slot.armed = null;
+		}
+		if (slot.armed !== null && slot.held === false && typeof kernel.hold === 'function') {
+			slot.held = true;
+			asking = kernel.hold(slot.armed, facts, seen.consent);
+		}
+	} catch {
+		asking = null;
+	}
+	// a question was put: the app waits for its answer, and only a refusal ends the request here
+	if (asking !== null && typeof asking.then === 'function') {
+		const settled = asking.then(refusedBy, () => false);
+		
+		return typeof run === 'function' ? settled.then((refused) => (refused ? undefined : run())) : settled;
+	}
+	
+	return serve();
+}
+
+/** what a late middleware tells a second look: its options, each a function of the host's request, asked now */
+const toldBy = (host, {authed = null, session = null, user = null, can = null, nonce = null, staff = null} = {}) => ({
+	...(typeof authed === 'function' ? {authed: asked(() => authed(host), false) === true} : {}),
+	...(typeof staff === 'function' ? {staff: asked(() => staff(host), null)} : {}),
+	...(typeof session === 'function' ? {session: asked(() => session(host), null) === true} : {}),
+	...(typeof user === 'function' ? {user: asked(() => user(host), '')} : {}),
+	...(typeof can === 'function' ? {can: (capability) => can(host, capability)} : {}),
+	...(typeof nonce === 'function' ? {nonce: (action, value) => nonce(host, action, value)} : {}),
+});
+
+/**
+ * shieldAgain() as a Koa middleware, mounted where the app knows the caller and has parsed the body — after its
+ * session or token middleware and its body parser, on a router or on the app: `authed`, `session`, `user`, `staff`,
+ * `can` and `nonce` as koaShield() takes them, asked of the request now. The rest of the chain runs unless the look
+ * refuses
+ */
+export function koaShieldLater(options = {}) {
+	return (ctx, next) => shieldAgain(ctx, toldBy(ctx, options ?? {}), next);
+}
+
+/** the same for Express and connect, as (req, res, next), the options as expressShield() takes them */
+export function expressShieldLater(options = {}) {
+	return (req, res, next) => {
+		const settled = shieldAgain(req, toldBy(req, options ?? {}), () => next?.());
+		if (typeof settled?.then === 'function') {
+			// a chain that throws after a question's wait has no caller left: the host's own error path takes it
+			settled.catch((error) => next?.(error));
+		}
+	};
+}
+
+/**
  * Koa: `ip` defaults to the socket's address; `caseless` says the app routes a path without case (koa-router's
- * default, `sensitive: false`), so a vpatch's `path` conditions read it without case whatever their `ci`
+ * default, `sensitive: false`), so a vpatch's `path` conditions read it without case whatever their `ci`. With
+ * `later` the request is judged twice: here as it came — what needs no caller is refused, what depends on one is
+ * held where no `authed` is given — and again where the app calls shieldAgain() or mounts koaShieldLater(), which
+ * settles it; a request no second look comes for is settled by this one once its answer is done. `roles` names the
+ * roles that carry an administrator's rights in this app, and `staff`, a function of ctx, says whether the signed-in
+ * user is one of the people who run it (Facts' roles and staff): with `staff` the pull names it (Kernel's staffTold())
  */
 export function koaShield(kernel, {consent, authed = null, session = null, user = null, ip = null, can = null, nonce = null, options = {},
-	caseless = true, folder = ''} = {}) {
-	// the pull says whether this host tells who is signed in: without `authed` codesafe serves the threat addresses to count only
-	kernel?.callerTold?.(typeof authed === 'function');
+	caseless = true, folder = '', later = false, roles = null, staff = null} = {}) {
+	// the pull says whether this host tells who is signed in: without `authed` codesafe serves the threat addresses to count only;
+	// a host that judges a request twice tells it at the second look
+	const tells = later === true || typeof authed === 'function';
+	kernel?.callerTold?.(tells);
+	if (typeof staff === 'function') {
+		kernel?.staffTold?.(true);
+	}
+	// read once: every request is handed the same list
+	const named = Facts.rolesOf(roles);
 	
 	return async (ctx, next) => {
 		const seen = {};
-		const verdict = verdictOf(kernel, consent, ctx, () => {
+		// the request as the kernel reads it: as it came, and again with what the app told a second look (shieldAgain())
+		const build = (told = null) => {
 			const request = ctx.request ?? {};
 			const contentType = asked(() => ctx.get?.('content-type') ?? '', '');
 			const files = request.files ?? ctx.request?.files;
 			const unparsed = request.body?.[Symbol.for('unparsedBody')];
 			// a body sent and none handed: the shield before koa-body or koa-bodyparser
-			unhanded(kernel, request.headers ?? ctx.req?.headers ?? {}, request.body !== undefined || request.rawBody !== undefined);
+			// a first look that a second follows waits for the body with it
+			if (later !== true || told !== null) {
+				unhanded(kernel, request.headers ?? ctx.req?.headers ?? {}, request.body !== undefined || request.rawBody !== undefined);
+			}
 			// the body as sent: koa-body's unparsed one, a text or raw body it left as it came, or koa-bodyparser's rawBody
 			const raw = () => unparsed ?? keptBody(request.body) ?? keptBody(request.rawBody);
 			// the query and the form as the app reads them, where a module says it parses them its own way
@@ -13558,22 +14313,19 @@ export function koaShield(kernel, {consent, authed = null, session = null, user 
 				platforms: kernel.platforms,
 				options,
 				caseless: caseless !== false,
-				can: can ? (capability) => can(ctx, capability) : null,
-				nonce: nonce ? (action, value) => nonce(ctx, action, value) : null,
 				ua: asked(() => ctx.get?.('user-agent') ?? '', ''),
 				// a host's own reading that throws or names no address: the socket's address
 				ip: ip ? addressOr(() => ip(ctx), socket) : socket,
-				authed: authed ? asked(() => authed(ctx), false) === true : false,
-				// whether the session cookie signed the caller in, not a token: only such a caller confirms a step back (Kernel's stepBack()); no
-				// browser session is named (who), so a request handed here keeps no offer
-				session: session ? asked(() => session(ctx), null) === true : null,
-				user: user ? asked(() => user(ctx), '') : '', // Facts decides what is a user
+				...toldCaller(ctx, {authed, session, user, can, nonce, staff}, told, later === true),
+				roles: named,
 				// the raw body: koa-body keeps it under this symbol with includeUnparsed
 				body: input?.form ? formBody(contentType, input.form, kept) : Facts.bodyReader(contentType, parsed, kept),
 				// the body as sent, which a module parses as its app does (WordPress's XML-RPC server)
 				raw,
 			});
-		}, ctx.res, asked(() => ctx.get?.('traceparent'), ''), seen);
+		};
+		const traceparent = asked(() => ctx.get?.('traceparent'), '');
+		const verdict = verdictOf(kernel, consent, ctx, build, ctx.res, traceparent, seen, later !== true);
 		let refused = false;
 		const refuse = (refusal) => {
 			refused = true;
@@ -13586,19 +14338,21 @@ export function koaShield(kernel, {consent, authed = null, session = null, user 
 			ctx.type = 'text/plain';
 			ctx.body = refusal.status() === 429 ? 'Too Many Requests\n' : 'Forbidden\n';
 		};
+		// judged twice: this look settles what it refuses, the second look or the answer's end the rest
+		const look = later === true ? lookKept(kernel, ctx.req, ctx.res, seen, verdict, build, refuse, traceparent) : null;
 		if (verdict?.isBlock()) {
 			refuse(verdict);
 			
 			return;
 		}
-		await watched(kernel, seen, verdict, typeof authed === 'function', ctx.res, next, refuse);
+		await watched(kernel, seen, verdict, tells, ctx.res, next, refuse, null, look?.slot ?? null);
 		// a refusal carries no decoy
 		if (refused) {
 			return;
 		}
 		// koa writes the answer after the whole chain: its status is known here
 		const set = (name, value) => ctx.set(name, value);
-		baited(kernel, seen, typeof authed === 'function', folder, ctx.status, ctx.headerSent === true, set);
+		baited(kernel, seen, tells, folder, ctx.status, ctx.headerSent === true, set);
 	};
 }
 
@@ -13608,20 +14362,32 @@ export function koaShield(kernel, {consent, authed = null, session = null, user 
  * visitor writes — a host behind a proxy hands its own reading. Without Express's parsed query (connect, plain
  * node:http) the query is the URI's own, read as the kernel reads the URI (Facts.rawQuery() of its origin form), so an
  * absolute-form target is read as any other. `caseless` as koaShield's: Express's default routing (`caseSensitive`
- * off). A request's reports wait for `res` to finish, as koaShield's wait for ctx.res
+ * off). A request's reports wait for `res` to finish, as koaShield's wait for ctx.res. `later` as koaShield's, the
+ * second look by shieldAgain() or expressShieldLater()
  */
 export function expressShield(kernel, {consent, authed = null, session = null, user = null, ip = null, can = null, nonce = null, options = {},
-	caseless = true, folder = ''} = {}) {
-	// the pull says whether this host tells who is signed in: without `authed` codesafe serves the threat addresses to count only
-	kernel?.callerTold?.(typeof authed === 'function');
+	caseless = true, folder = '', later = false, roles = null, staff = null} = {}) {
+	// the pull says whether this host tells who is signed in: without `authed` codesafe serves the threat addresses to count only;
+	// a host that judges a request twice tells it at the second look
+	const tells = later === true || typeof authed === 'function';
+	kernel?.callerTold?.(tells);
+	if (typeof staff === 'function') {
+		kernel?.staffTold?.(true);
+	}
+	// read once: every request is handed the same list
+	const named = Facts.rolesOf(roles);
 	
 	return (req, res, next) => {
 		const seen = {};
-		const verdict = verdictOf(kernel, consent, req, () => {
+		// the request as the kernel reads it: as it came, and again with what the app told a second look (shieldAgain())
+		const build = (told = null) => {
 			const files = req.files ?? (req.file ? {[req.file.fieldname ?? 'file']: req.file} : {});
 			const contentType = req.headers?.['content-type'] ?? '';
 			// a body sent and none handed: the shield before express.json() and express.urlencoded()
-			unhanded(kernel, req.headers ?? {}, req.body !== undefined || req.rawBody !== undefined);
+			// a first look that a second follows waits for the body with it
+			if (later !== true || told !== null) {
+				unhanded(kernel, req.headers ?? {}, req.body !== undefined || req.rawBody !== undefined);
+			}
 			// the body as sent: a rawBody the host kept, or a text or raw body express.text() and express.raw() left as it came
 			const raw = () => keptBody(req.rawBody) ?? keptBody(req.body);
 			// the query and the form as the app reads them, where a module says it parses them its own way
@@ -13649,21 +14415,18 @@ export function expressShield(kernel, {consent, authed = null, session = null, u
 				platforms: kernel.platforms,
 				options,
 				caseless: caseless !== false,
-				can: can ? (capability) => can(req, capability) : null,
-				nonce: nonce ? (action, value) => nonce(req, action, value) : null,
 				ua: req.headers?.['user-agent'] ?? '',
 				// a host's own reading that throws or names no address: the socket's address
 				ip: ip ? addressOr(() => ip(req), socket) : socket,
-				authed: authed ? asked(() => authed(req), false) === true : false,
-				// whether the session cookie signed the caller in, not a token: only such a caller confirms a step back (Kernel's stepBack()); no
-				// browser session is named (who), so a request handed here keeps no offer
-				session: session ? asked(() => session(req), null) === true : null,
-				user: user ? asked(() => user(req), '') : '', // Facts decides what is a user
+				...toldCaller(req, {authed, session, user, can, nonce, staff}, told, later === true),
+				roles: named,
 				body: input?.form ? formBody(contentType, input.form, kept) : Facts.bodyReader(contentType, parsed, kept),
 				// the body as sent, which a module parses as its app does (WordPress's XML-RPC server)
 				raw,
 			});
-		}, res, asked(() => req.headers?.traceparent, ''), seen);
+		};
+		const traceparent = asked(() => req.headers?.traceparent, '');
+		const verdict = verdictOf(kernel, consent, req, build, res, traceparent, seen, later !== true);
 		let refused = false;
 		const refuse = (refusal) => {
 			// before the head is written: a refusal carries no decoy
@@ -13678,13 +14441,15 @@ export function expressShield(kernel, {consent, authed = null, session = null, u
 			}
 			res.end(limited ? 'Too Many Requests\n' : 'Forbidden\n');
 		};
+		// judged twice: this look settles what it refuses, the second look or the answer's end the rest
+		const look = later === true ? lookKept(kernel, req, res, seen, verdict, build, refuse, traceparent) : null;
 		if (verdict?.isBlock()) {
 			refuse(verdict);
 			
 			return;
 		}
 		const writeHead = res?.writeHead;
-		if (typeof authed === 'function' && seen.facts !== undefined && typeof writeHead === 'function') {
+		if (tells && seen.facts !== undefined && typeof writeHead === 'function') {
 			let asked = false;
 			// the answer's status is known when its head is written, the one moment a header can still follow it: the
 			// response's own writeHead runs with what it was given, after the decoy's header is set
@@ -13699,7 +14464,7 @@ export function expressShield(kernel, {consent, authed = null, session = null, u
 				return writeHead.apply(this, given);
 			};
 		}
-		watched(kernel, seen, verdict, typeof authed === 'function', res, () => next?.(), refuse, (error) => next?.(error));
+		watched(kernel, seen, verdict, tells, res, () => next?.(), refuse, (error) => next?.(error), look?.slot ?? null);
 	};
 }
 
@@ -13718,8 +14483,15 @@ export class Armed {
 	static USERS = 'users';
 	static CONTENT = 'content';
 	static TIME = 'time';
+	/** the app's call to an address inside its own network, which the request named, went out (reached()) */
+	static INSIDE = 'inside';
 	/** the witnesses, in the order a report names them */
-	static WITNESSES = [Armed.DATABASE, Armed.FETCH, Armed.USERS, Armed.CONTENT, Armed.TIME];
+	static WITNESSES = [Armed.DATABASE, Armed.FETCH, Armed.USERS, Armed.CONTENT, Armed.TIME, Armed.INSIDE];
+	/** the seconds after the answer in which a witness that speaks is still reported, and how often for one request */
+	static LATE_SECONDS = 30;
+	static LATE_MAX = 2;
+	/** the milliseconds a late report waits for more words: a call that is asked for and goes out is told at once */
+	static LATE_WAIT_MS = 250;
 	static MARK_SQL = 'sql';
 	static MARK_SLEEP = 'sleep';
 	static MARK_PATH = 'path';
@@ -13727,6 +14499,10 @@ export class Armed {
 	static MARK_OBJECT = 'object';
 	static MARK_MARKUP = 'markup';
 	static MARK_HOST = 'host';
+	/** a role with an administrator's rights, named by a value or a key (Kernel.roleClaimed()); the mark carries the name as `role` */
+	static MARK_ROLE = 'role';
+	/** the blanks around a role's name that a value which is the name alone may hold */
+	static ROLE_BLANKS = 8;
 	/** what the users witness may say */
 	static ADMIN_CREATED = 'admin_created';
 	static ROLE_RAISED = 'role_raised';
@@ -13812,12 +14588,38 @@ export class Armed {
 	#signs = new Map();
 	/** the answer's first bytes as the host handed them (heard()) */
 	#answer = '';
+	/** whether a trusted caller turned out to have sent the request (disarm()) */
+	#off = false;
+	/** whether a signed-in member sent the request, no visitor */
+	#member;
+	/** the caller's address, for what the inside witness speaks for */
+	#ip;
+	/** each witness's sight as it was last reported (keyed()), by the witness */
+	#told = new Map();
+	/** what the host does once a witness speaks after the answer went out (later()), until when, and how often still */
+	#late = null;
+	#lateUntil = 0;
+	#lateLeft = 0;
+	/** whether a late report waits for the running code's turn to end */
+	#stirred = false;
+	/** whether the answer went out (later()) */
+	#after = false;
 	
-	/** `marks` as Kernel.marksOf() gives them, `rules` the watching rules the request matched, `started` when it began, in milliseconds */
-	constructor(marks, rules, started) {
+	/**
+	 * `marks` as Kernel.marksOf() gives them, `rules` the watching rules the request matched, `started` when it began, in
+	 * milliseconds, `member` true for a signed-in caller who is no staff, `ip` the caller's address
+	 */
+	constructor(marks, rules, started, member = false, ip = '') {
 		this.#marks = marks;
 		this.#rules = rules;
 		this.#started = started;
+		this.#member = member === true;
+		this.#ip = String(ip ?? '');
+	}
+	
+	/** whether a signed-in member sent the request */
+	member() {
+		return this.#member;
 	}
 	
 	/** a text or a buffer as bytes, a character a byte */
@@ -13836,6 +14638,7 @@ export class Armed {
 			case Armed.DATABASE:
 				return this.#carries(Armed.MARK_SQL);
 			case Armed.FETCH:
+			case Armed.INSIDE:
 				return this.#carries(Armed.MARK_HOST);
 			case Armed.USERS:
 				return true;
@@ -13848,11 +14651,100 @@ export class Armed {
 		}
 	}
 	
+	/**
+	 * The request told to be a trusted caller's after it was armed: what a witness said is dropped and none speaks
+	 * again. For a host that learns the caller at a second look (shieldAgain()); no PHP adapter arms before it knows
+	 */
+	disarm() {
+		this.#off = true;
+		this.#signs.clear();
+	}
+	
+	/**
+	 * What a second reading of the same request armed, taken in: the marks of the parameters this one holds none of,
+	 * and the rules, each within its cap
+	 */
+	join(other) {
+		// who sent it is what the later reading knows
+		this.#member = other.#member;
+		for (const mark of other.#marks) {
+			if (this.#marks.length < Armed.MARKS_MAX && this.#marks.some((held) => held.param === mark.param) === false) {
+				this.#marks.push(mark);
+			}
+		}
+		for (const rule of other.#rules) {
+			if (this.#rules.length < Armed.RULES_MAX && this.#rules.includes(rule) === false) {
+				this.#rules.push(rule);
+			}
+		}
+	}
+	
 	/** one more word for a witness, each once, SIGNS_MAX at most */
 	#say(witness, word) {
+		if (this.#off) {
+			return;
+		}
 		const said = this.#signs.get(witness) ?? [];
 		if (said.includes(word) === false && said.length < Armed.SIGNS_MAX) {
 			this.#signs.set(witness, [...said, word]);
+			this.#stir();
+		}
+	}
+	
+	/**
+	 * The answer went out: a witness that speaks within LATE_SECONDS is still reported, by `report`, LATE_MAX times
+	 * for this request — an app that calls an address a request named once the answer is sent tells of it too
+	 */
+	later(report, now = Date.now()) {
+		this.#after = true;
+		this.#late = typeof report === 'function' ? report : null;
+		this.#lateUntil = now + Armed.LATE_SECONDS * 1000;
+		this.#lateLeft = Armed.LATE_MAX;
+	}
+	
+	/** a word said after the answer went out: the host is told LATE_WAIT_MS later, so the words of one call go out together */
+	#stir() {
+		if (this.#late === null || this.#stirred) {
+			return;
+		}
+		if (this.#lateLeft <= 0 || Date.now() > this.#lateUntil) {
+			// past the time or the count: the host's sender is let go
+			this.#late = null;
+			
+			return;
+		}
+		this.#stirred = true;
+		const wait = setTimeout(() => {
+			this.#stirred = false;
+			const report = this.#late;
+			this.#lateLeft--;
+			if (this.#lateLeft <= 0) {
+				this.#late = null;
+			}
+			try {
+				report?.();
+			} catch {
+				// a witness never breaks the app
+			}
+		}, Armed.LATE_WAIT_MS);
+		// a report that waits keeps no process alive
+		wait.unref?.();
+	}
+	
+	/** whether a witness's sight is the one last reported for this request (sent()): it rides along with a later report and takes no cap again */
+	told(witness) {
+		return this.#told.get(witness) === this.keyed(witness);
+	}
+	
+	/** whether a witness has a sight that was not reported yet */
+	news() {
+		return this.witnesses().some((witness) => this.told(witness) === false);
+	}
+	
+	/** a report went out: what each witness said is what was told */
+	sent() {
+		for (const witness of this.witnesses()) {
+			this.#told.set(witness, this.keyed(witness));
 		}
 	}
 	
@@ -13918,14 +14810,40 @@ export class Armed {
 		return inside === '' || (inside === sql[at] && sql[at + 1] !== inside);
 	}
 	
-	/** the fetch witness: a URL the app asks for. It speaks where its host is one the request itself named */
+	/**
+	 * The fetch witness: a URL the app asks for. It speaks where its host is one the request itself named, in any
+	 * spelling of the same address (Kernel.hostKey()). Whether it spoke
+	 */
 	fetched(url) {
+		return this.#called(url, Armed.FETCH);
+	}
+	
+	/**
+	 * The inside witness: a URL the app asked for and its call went out — an answer came, or the request was sent on
+	 * a connection. It speaks where the URL's host is one the request itself named and an address inside the site's
+	 * own network (Kernel.insideNamed()); a call the app, its client or the site's own check refused never went out,
+	 * so a host says this only where it knows. Whether it spoke
+	 */
+	reached(url) {
 		const host = Kernel.urlHost(toBytes(url));
+		
+		return Kernel.insideNamed(host, this.#ip) && this.#called(url, Armed.INSIDE);
+	}
+	
+	/** `witness` speaks for every mark whose host a URL names, in any spelling of the same address; whether one did */
+	#called(url, witness) {
+		const host = Kernel.urlHost(toBytes(url));
+		const key = host === '' ? '' : Kernel.hostKey(host);
+		let spoke = false;
 		for (const mark of this.#marks) {
-			if (host !== '' && mark.host === host) {
-				this.#say(Armed.FETCH, mark.param);
+			if (host === '' || (mark.host ?? '') === '' || (mark.host !== host && Kernel.hostKey(mark.host) !== key)) {
+				continue;
 			}
+			this.#say(witness, mark.param);
+			spoke = true;
 		}
+		
+		return spoke;
 	}
 	
 	/** the users witness: what the app changed of its users or its sign-up while it served this request */
@@ -13985,7 +14903,7 @@ export class Armed {
 			asked = mark.asked > 0 && (asked === 0 || mark.asked < asked) ? mark.asked : asked;
 		}
 		const spent = ms ?? Math.floor(Date.now() - this.#started);
-		if (asked > 0 && spent >= asked * 1000) {
+		if (this.#off === false && asked > 0 && spent >= asked * 1000) {
 			this.#signs.set(Armed.TIME, {asked, took_ms: spent});
 		}
 	}
@@ -14005,7 +14923,8 @@ export class Armed {
 			const name = mark.param.slice(mark.param.indexOf(':') + 1);
 			const shown = name !== '?' && Hold.withheld(name, own.names) === false;
 			
-			return {param: mark.param, kinds: mark.kinds, ...(shown ? {value: Hold.valued(mark.value, own.texts)} : {})};
+			return {param: mark.param, kinds: mark.kinds, ...(mark.role === undefined ? {} : {role: mark.role}),
+				...(shown ? {value: Hold.valued(mark.value, own.texts)} : {})};
 		});
 	}
 	
@@ -14038,7 +14957,7 @@ export class Armed {
 	/** what a witness's hourly gate is keyed by beside the address: the parameters it named, or every marked parameter and the words it said */
 	keyed(witness) {
 		const said = this.#signs.get(witness) ?? [];
-		const names = witness === Armed.DATABASE || witness === Armed.FETCH;
+		const names = witness === Armed.DATABASE || witness === Armed.FETCH || witness === Armed.INSIDE;
 		const params = names ? [] : this.#marks.map((mark) => mark.param);
 		const words = witness === Armed.TIME ? [] : said;
 		
@@ -14047,20 +14966,25 @@ export class Armed {
 	
 	/**
 	 * What the report says beside its message: the witnesses and their signs, the rules and the marks that armed
-	 * the request, and that the caller was not signed in. A parameter's name and closed words only: no value, no
-	 * statement, no answer
+	 * the request, who sent it: a caller not signed in, or a signed-in member (`member`), and `late` where it is made
+	 * after the answer went out (later()). A parameter's name and closed words only — a role's name is the host's own
+	 * word (Facts' roles) — no value, no statement, no answer
 	 */
 	extra() {
 		const signs = {};
 		for (const witness of this.witnesses()) {
 			signs[witness] = this.#signs.get(witness);
 		}
+		const marks = this.#marks.map((mark) => ({param: mark.param, kinds: mark.kinds, ...(mark.role === undefined ? {} : {role: mark.role})}));
 		
 		return {
 			witnesses: this.witnesses(),
 			signs,
-			armed: {rules: this.#rules, marks: this.#marks.map((mark) => ({param: mark.param, kinds: mark.kinds}))},
-			authed: false,
+			armed: {rules: this.#rules, marks},
+			// an older codesafe takes no report of a signed-in caller: a member's is none to it
+			authed: this.#member,
+			...(this.#member ? {member: true} : {}),
+			...(this.#after ? {late: true} : {}),
 		};
 	}
 }
@@ -14696,9 +15620,10 @@ export class Hold {
 	/**
 	 * The question's body: the request's method, its URI as reduced() leaves it, the address and the user agent, why
 	 * it is held and what armed it (Armed's asked()), every text as text() reads it, the URI without what the site's
-	 * own patterns take out (`own`, own()). Throws where one of those patterns does not run
+	 * own patterns take out (`own`, own()), and `member` where a signed-in caller who is no staff sent it (Armed's
+	 * member()). Throws where one of those patterns does not run
 	 */
-	static question(facts, why, armed, nonce, now, own = Hold.OWN_NONE) {
+	static question(facts, why, armed, nonce, now, own = Hold.OWN_NONE, member = false) {
 		return JSON.stringify({
 			v: Hold.VERSION,
 			nonce,
@@ -14709,6 +15634,7 @@ export class Hold {
 			ua: Hold.text(String(facts.ua).slice(0, Hold.UA_MAX)),
 			why,
 			armed,
+			...(member === true ? {member: true} : {}),
 		});
 	}
 }

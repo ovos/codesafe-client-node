@@ -11,9 +11,10 @@ import {test} from 'node:test';
 const CLIENT_FUNCTIONS = [
 	'init', 'captureException', 'captureMessage', 'report404', 'reportRefusal', 'observeRequest',
 	'announceRelease', 'sendInventory', 'contextFromRequest', 'clientAddress', 'maskName', 'proseName', 'flush',
+	'reportRefused', 'koaRefusals', 'expressRefusals',
 ];
 const SHIELD_CLASSES = ['Kernel', 'Store', 'Consent', 'Facts', 'Verdict', 'Ruleset'];
-const SHIELD_FUNCTIONS = ['koaShield', 'expressShield'];
+const SHIELD_FUNCTIONS = ['koaShield', 'expressShield', 'koaShieldLater', 'expressShieldLater', 'shieldAgain'];
 const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
 test('the client loads by the package name and exports its functions', async () => {

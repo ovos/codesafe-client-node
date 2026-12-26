@@ -27,8 +27,9 @@ The same rules are judged the same way by the PHP kernel in
 
 ## Status
 
-1.0.0 is the first version; [CHANGELOG.md](CHANGELOG.md) says what it holds. It is released as a tag of this
-repository and not on the npm registry: install it with `npm install github:ovos/codesafe-client-node#v1.0.0`.
+1.1.0 is the current version; [CHANGELOG.md](CHANGELOG.md) says what each version holds. A version is released
+as a tag of this repository and not on the npm registry: install it with
+`npm install github:ovos/codesafe-client-node#v1.1.0`.
 
 ## Requirements
 
@@ -61,6 +62,7 @@ Beside `captureException` and `captureMessage`:
 |---|---|
 | `report404(path, extra)` | a request that matched no route, as an access event and not an error |
 | `reportRefusal(kind, message, extra)` | a refusal the app made on purpose: `auth_failure`, `csrf_reject`, `permission_denied`, `rate_limited` … |
+| `reportRefused(request, response, userId)` | a 403 the app answered a signed-in user, by the request it refused; the middlewares `koaRefusals({user})` and `expressRefusals({user})` call it for every answer |
 | `observeRequest({status, method, route, authed})` | one finished response, counted into per-minute traffic counters (`init({rollups: true})`) |
 | `announceRelease(release, options)` | a deploy |
 | `flush(timeoutMs)` | resolves when the reports on the wire have settled, before a `process.exit()` |
@@ -94,6 +96,58 @@ Mount it before the routes and after the session or token middleware. `expressSh
 Express. A host in front of WordPress also loads `@ovos-media/codesafe-client/shield-wordpress` and passes
 `platforms: [wordpress]` to the kernel. The header of [`shield.mjs`](shield.mjs) describes the rule grammar,
 the limits and what the kernel does when codesafe cannot be reached.
+
+### Who runs the app
+
+`authed` says who is signed in. Two more answers are optional, and without them the Shield judges as it does
+with `authed` alone:
+
+```js
+app.use(koaShield(kernel, {
+	consent,
+	authed: (ctx) => Boolean(ctx.state.user),
+	staff: (ctx) => ctx.state.user?.isStaff === true,   // one of the people who run the app
+	roles: ['admin', 'owner'],                          // the roles that carry an administrator's rights
+}));
+```
+
+- `staff` says whether the signed-in user is one of the people who run the app. A signed-in user it answers
+  `false` for is judged as a caller who is not signed in is: where anybody may register, an account proves
+  nothing. Only a boolean counts, and without `staff` every signed-in user is trusted.
+- `roles` names the roles that carry an administrator's rights, 16 at most. A request that asks for one, as a
+  value or as a key, is marked, and codesafe can hold and judge such a request before the app answers it.
+
+### An app that learns its caller inside its routes
+
+Where a router reads the session, a resolver checks the token or each route parses its own body, mount the
+Shield first with `later: true` and have the request judged again where the caller is known:
+
+```js
+app.use(koaShield(kernel, {consent, later: true}));
+// … session, body parser, router …
+router.use(koaShieldLater({
+	authed: (ctx) => ctx.state.user != null,
+	staff: (ctx) => ctx.state.user?.isStaff === true,
+}));
+```
+
+The first look refuses what needs no caller. The second judges the request again with the caller and the body
+the app parsed; a rate rule counts the request once for both. `expressShieldLater()` is the same for Express.
+An app without such a place calls `shieldAgain(ctx, {authed, staff})` itself: it answers `true` where the
+request was refused and the app must stop, `false` where it goes on, and a promise of one of the two where
+codesafe is asked first. A route that never looks again is only watched: with `later: true` and no second
+look the Shield protects less than with `authed` on the first.
+
+### The refusals of one account
+
+```js
+app.use(codesafe.koaRefusals({user: (ctx) => ctx.state.user?.id}));
+```
+
+Mounted before the routes, it reports each 403 the app answers a signed-in user; `user` is asked once the
+answer is done. codesafe counts how many different requests one account was refused within minutes and marks
+the account that keeps trying what it may not reach. `expressRefusals()` is the same for Express, and
+`reportRefused(request, response, userId)` is the call behind both.
 
 ## What leaves the process
 
