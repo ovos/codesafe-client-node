@@ -1,10 +1,9 @@
 # Changelog
 
-Versions follow [semantic versioning](https://semver.org/). Each entry names the wire string the client
-sends with every report (`CLIENT`, `node-client/<date>.<n>`), which is how a codesafe instance shows what a
-service runs.
+Each entry names the wire string the client sends with every report (`CLIENT`, `node-client/<date>.<n>`),
+which is how a codesafe instance shows what a service runs.
 
-## 1.1.0
+## 1.0.1
 
 2026-12-26. Wire string `node-client/2026.12.26.1`. The files are those of codesafe's development branch on that
 day. No name is removed, and the kernel judges the rules it was served before as it did. Three things start by

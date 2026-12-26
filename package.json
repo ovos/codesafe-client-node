@@ -1,6 +1,6 @@
 {
 	"name": "@ovos-media/codesafe-client",
-	"version": "1.1.0",
+	"version": "1.0.1",
 	"private": true,
 	"description": "ovos codesafe for Node.js — from the first threat to the verified patch. Connects a service to codesafe, which detects the attacks on it and the errors in its code, shields against the attack pattern while the fix ships, and proves the fix held.",
 	"keywords": [
