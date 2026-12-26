@@ -28,9 +28,9 @@ The same rules are judged the same way by the PHP kernel in
 
 ## Status
 
-1.0.3 is the current version; [CHANGELOG.md](CHANGELOG.md) says what each version holds. A version is released
+1.0.4 is the current version; [CHANGELOG.md](CHANGELOG.md) says what each version holds. A version is released
 as a tag of this repository and not on the npm registry: install it with
-`npm install github:ovos/codesafe-client-node#v1.0.3`.
+`npm install github:ovos/codesafe-client-node#v1.0.4`.
 
 ## Requirements
 
@@ -67,6 +67,10 @@ Beside `captureException` and `captureMessage`:
 | `observeRequest({status, method, route, authed})` | one finished response, counted into per-minute traffic counters (`init({rollups: true})`) |
 | `announceRelease(release, options)` | a deploy |
 | `flush(timeoutMs)` | resolves when the reports on the wire have settled, before a `process.exit()` |
+
+`logLevel` is the least severe priority that is sent, 4 (WARNING) unless `init()` says otherwise. A caller who hangs
+up amid a request's body (an error of type `request.aborted`) is taken at INFO, so it is sent only with
+`logLevel: 6`, and codesafe makes no issue of an INFO event unless the project is set to.
 
 Every option and call is documented at the top of [`codesafe-client.mjs`](codesafe-client.mjs).
 
@@ -195,6 +199,9 @@ const codesafe = require('@ovos-media/codesafe-client') as typeof import('@ovos-
   segments and credentials in a body become `[redacted]`.
 - Identities (e-mail addresses, usernames) are sent as they are. codesafe masks them on
   arrival and keeps the original encrypted for an audited reveal.
+- An error's report names the file and the line it was thrown at and carries the source lines around that line,
+  five before and five after, of a JavaScript or TypeScript source file on this machine alone.
+  `init({sourceContext: false})` sends no source lines.
 - The inventory names installed packages and their exact versions from the lock file, never a path or a URL.
   `init({inventory: false})` turns it off.
 - Reports are capped per minute, so an error storm or a scan cannot flood the instance.

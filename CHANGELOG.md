@@ -3,6 +3,51 @@
 Each entry names the wire string the client sends with every report (`CLIENT`, `node-client/<date>.<n>`),
 which is how a codesafe instance shows what a service runs.
 
+## 1.0.4
+
+2026-12-26. Wire string `node-client/2026.12.26.3`. The client module alone changes; `shield.mjs` and
+`shield-wordpress.mjs` are the files of 1.0.3, byte for byte. One of the five changes is a security fix, the last
+one below. **Every error that has a stack comes back once as a new issue** when a service takes this version
+(the first point says why).
+
+- **An error names its file and line.** A report of an error carried neither, so codesafe's FILE column stayed
+  empty and errors of one class and message were one issue wherever they were thrown. Every error now carries the
+  file and the line it was thrown at, also with `sourceContext` off, since naming a place opens no file. codesafe
+  groups by the file as well, so each error with a stack gets a new fingerprint once; messages, 404s and refusals
+  keep theirs. A failed `fetch()` keeps its endpoint as its file. Update the codesafe instance first: one from
+  before this change stores the part of a path behind a folder named `auth`, `token`, `jwt` or `secret` as
+  `[redacted]`.
+- **Every report names the client.** Only the hello said which client a service runs. Errors, messages, 404s,
+  refusals and the Shield's reports carry `client` now.
+- **A caller who hangs up amid the body is no error.** `raw-body`, and with it `body-parser`, `koa-bodyparser`,
+  `co-body` and `koa-body`, throws an error of type `request.aborted` then, and each route got an issue for it.
+  `captureException()` takes such an error at INFO (6) at most, whatever priority it is given: with the default
+  `logLevel` of 4 nothing is sent, and with `logLevel: 6` it is stored as an INFO event, of which codesafe makes
+  no issue unless the project is set to. Only the thrown error's own `type` counts, never its message, its code
+  or its cause, so a host that hands over a copy of the error carries `type` over or passes the priority
+  itself. A crash is reported as any crash.
+- **The 403 of a caller who left is reported.** `koaRefusals()` and `expressRefusals()` reported a 403 when the
+  answer finished, and the answer of a caller who hung up first never finishes, so that refusal was lost. They
+  report once, by the status the answer's head was written with: at the app's own `end()`, at `finish`, at a
+  close once the head went out, and under Koa by the 403 the chain set or threw once the chain is over and the
+  caller is gone. One case stays unreported outside Koa: the caller left first and the app then sends its 403
+  as a file or a stream.
+- **Security: a message can no longer make the client read a file.** With `sourceContext` on, which is the
+  default, the client reads the source lines around an error's top frame and sends them with the report. A stack
+  opens with the error's message, which the client cuts off before it looks for a frame. V8 writes a stack at
+  its first read. Where the message changed after that (a logger printed the error first), or where the error
+  handed over is a copy with a message of its own and the original's stack, the stack still opened with the old
+  message, and a line of it shaped like a frame (`at f (/app/.env:1:1)`) was taken for one: the client read
+  the file it named and sent up to eleven lines of it to the codesafe instance. That needs an error whose first
+  message holds text a caller chose, a line break included; the lines went to the service's own codesafe
+  instance and to nobody else. Every version before this one is affected. A frame now names a JavaScript or
+  TypeScript source file on this machine (`.js`, `.mjs`, `.cjs`, `.jsx`, `.ts`, `.mts`, `.cts`, `.tsx`; no
+  `\\host\share` or `//host/share` path), or the next line is tried, for the lines read and for the file and
+  line sent alike. A service that fits the description updates, and looks through its events' source lines on
+  the instance for lines of a file that is no source file. Left as it is: behind such a stale message a forged
+  line that names a real source file is believed, so it can misname the place of an error and have that file's
+  lines sent, which a report carries by design.
+
 ## 1.0.3
 
 2026-12-26. Wire string `node-client/2026.12.26.2`. A fix for a host that judges a request twice (`later: true`). A

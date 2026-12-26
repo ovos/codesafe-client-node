@@ -19,6 +19,12 @@
  * `type` slot (node / 404 / security) rides beside them for codesafe instances that
  * have not updated yet.
  *
+ * logLevel (4) is the least severe priority that is sent, in syslog's
+ * numbers (0 the most severe, 7 the least): captureException() and
+ * captureMessage() drop a report whose priority is a higher number before
+ * anything leaves the process, so an INFO report (priority 6) needs
+ * `logLevel: 6`. report404() and reportRefusal() do not ask it.
+ *
  * Further options: instrumentFetch (true — tag failed fetch() calls with
  * the request and a stack captured at call time, so stack-less network
  * TypeErrors stay debuggable and group per endpoint), reportAborts
@@ -366,7 +372,7 @@ export async function announceRelease(release = '', options = {}) {
  * moved with every change that matters to codesafe, so PROJECTS shows which
  * copy a service runs (ovos-play vendors it)
  */
-export const CLIENT = 'node-client/2026.12.26.2';
+export const CLIENT = 'node-client/2026.12.26.3';
 
 /** the hello's rhythm: shortly after init, then daily; a refused one an hour later */
 const HELLO_FIRST_MS = 10000;
@@ -1327,7 +1333,8 @@ export function init(options) {
 		process.on('uncaughtException', async (error) => {
 			try {
 				console.error(error);
-				await captureException(error, {}, 2);
+				// the process ends here: a failure whatever threw, so not captureException(), which takes some to INFO
+				await reportException(error, {}, 2);
 				// whatever else is still on the wire (a rejection reported a
 				// moment ago) gets the same cap before the exit cuts it
 				await flush(config?.timeoutMs ?? 1000);
@@ -1386,7 +1393,27 @@ function entryOf(extra) {
 
 const ENTRIES = ['web', 'worker', 'cli'];
 
+/** INFO, syslog's 6: codesafe opens no issue for it */
+const PRIORITY_INFO = 6;
+
+/**
+ * Report a thrown error with its cause chain, each with the file and line it
+ * was thrown at. An error a body reader threw because the caller ended its
+ * request amid the body (`type` request.aborted, as raw-body names it) is no
+ * failure of the service: it is INFO at most, whatever `priority` says, so
+ * the default logLevel leaves it out. One that nobody catches and that ends
+ * the process is reported as any crash
+ */
 export async function captureException(error, extra = {}, priority = 3) {
+	if (error?.type === 'request.aborted') {
+		priority = Math.max(priority, PRIORITY_INFO);
+	}
+	
+	await reportException(error, extra, priority);
+}
+
+/** captureException() at the priority given, whatever the error is */
+async function reportException(error, extra, priority) {
 	// the budget BEFORE the work: past it, a storm of throws must not pay a
 	// statSync + readFileSync per frame for a report that is dropped anyway
 	if (!config || priority > config.logLevel || !allowSend()) {
@@ -1402,14 +1429,16 @@ export async function captureException(error, extra = {}, priority = 3) {
 	let current = error;
 	let previous = false;
 	while (current instanceof Error && events.length < 10) {
-		const code = config.sourceContext ? codeContext(current) : null;
+		const frame = throwSite(current);
+		const code = config.sourceContext ? codeContext(frame) : null;
+		// a rejected fetch has no useful stack — the failing endpoint is
+		// the grouping key, one issue per endpoint instead of one bucket
+		const endpoint = previous === false && request ? urlPath(request.url) : null;
 		events.push({
 			message: current.message,
 			className: current.name || 'Error',
-			// a rejected fetch has no useful stack — the failing endpoint is
-			// the grouping key, one issue per endpoint instead of one bucket
-			file: !previous && request ? urlPath(request.url) : '',
-			line: 0,
+			file: endpoint ?? frame?.file ?? '',
+			line: endpoint === null ? frame?.line ?? 0 : 0,
 			backtrace: current.stack ?? '',
 			previous,
 			...(code ? {code} : {}),
@@ -1638,19 +1667,97 @@ const refusedUser = (user, host) => {
 	}
 };
 
+/** whether the caller of an answer is gone: an HTTP/2 response says so on its stream alone, closed before destroyed */
+const callerLeft = (res) => res?.destroyed === true || res?.stream?.closed === true;
+
+/**
+ * Calls `report` once with the answer's status and headers, when the answer is final: the app ended it, or its head
+ * went out and the connection is done with it. The app's own end() is what tells of a caller who left: such a
+ * response says no finish, and one queued behind another on its connection says no close either. Returns the call
+ * itself, for a host that knows of an end the response does not show
+ */
+const onceAnswered = (res, report) => {
+	let told = false;
+	// the status the head was written with: a later statusCode changes no answer
+	let head = null;
+	const tell = (status) => {
+		if (told === false) {
+			told = true;
+			report({statusCode: head ?? status, getHeader: (name) => res?.getHeader?.(name)});
+		}
+	};
+	const sent = () => {
+		// a reset HTTP/2 stream says finish and close before the app answered, with no head sent
+		if (res.headersSent !== false) {
+			tell(res.statusCode);
+		}
+	};
+	res?.once?.('finish', sent);
+	// the caller left amid the body: the app may never end it
+	res?.once?.('close', sent);
+	const {writeHead, end} = res ?? {};
+	if (typeof writeHead === 'function') {
+		res.writeHead = function(...given) {
+			try {
+				const written = writeHead.apply(this, given);
+				// a closed HTTP/2 stream sends no head and drops the status it is given here
+				head ??= res.headersSent === false ? given[0] : res.statusCode;
+				
+				return written;
+			} catch (error) {
+				// Node 18 throws here, and so from end(), for an HTTP/2 stream the caller reset
+				if (callerLeft(res)) {
+					tell(given[0]);
+				}
+				throw error;
+			}
+		};
+	}
+	if (typeof end === 'function') {
+		res.end = function(...given) {
+			const ended = end.apply(this, given);
+			tell(res.statusCode);
+			
+			return ended;
+		};
+	}
+	
+	return tell;
+};
+
 /**
  * reportRefused() as a Koa middleware, mounted before the app's own: `user`
  * is asked of ctx once the answer is done, so the session or token
  * middleware may come after it, and gives the signed-in account's id or
- * nothing
+ * nothing. A caller who left before the app answered is reported as one who
+ * waits, a 403 the app throws included
  */
 export function koaRefusals({user = null} = {}) {
-	return (ctx, next) => {
+	return async (ctx, next) => {
 		// as it came: a mounted app reads a shorter path while it runs
 		const url = ctx.originalUrl ?? ctx.url;
-		ctx.res?.once?.('finish', () => reportRefused(ctx.req, ctx.res, refusedUser(user, ctx), {url}));
-		
-		return next();
+		const res = ctx.res;
+		const tell = onceAnswered(res, (answer) => reportRefused(ctx.req, answer, refusedUser(user, ctx), {url}));
+		let over = false;
+		let thrown = null;
+		// for a caller who left Koa writes no thrown error, so the chain's end is the answer; another status than 403
+		// is left to the response, as a middleware before this one may still set it
+		const left = () => {
+			if (over && callerLeft(res) && (thrown ?? res.statusCode) === 403) {
+				tell(403);
+			}
+		};
+		res?.once?.('close', left);
+		try {
+			return await next();
+		} catch (error) {
+			// the status Koa answers a thrown error with
+			thrown = error?.status || error?.statusCode || 500;
+			throw error;
+		} finally {
+			over = true;
+			left();
+		}
 	};
 }
 
@@ -1658,7 +1765,7 @@ export function koaRefusals({user = null} = {}) {
 export function expressRefusals({user = null} = {}) {
 	return (req, res, next) => {
 		const url = req.originalUrl ?? req.url;
-		res?.once?.('finish', () => reportRefused(req, res, refusedUser(user, req), {url}));
+		onceAnswered(res, (answer) => reportRefused(req, answer, refusedUser(user, req), {url}));
 		next?.();
 	};
 }
@@ -2736,13 +2843,24 @@ const CODE_MAX_LINE = 240;
 const CODE_MAX_FILE_BYTES = 2097152; // 2 MiB
 
 /**
- * ±CODE_RADIUS lines of source around the throw site — the first stack
- * frame that points at a real file (node: internals and eval frames are
- * skipped). {start, line, lines} or null; must never throw.
+ * Where an error was thrown — the first stack frame that points at a real
+ * file (node: internals and eval frames are skipped). {file, line} or null;
+ * opens no file, must never throw.
  */
-function codeContext(error) {
+function throwSite(error) {
 	try {
-		const frame = topFrame(error.stack, stackHeader(error));
+		return topFrame(error.stack, stackHeader(error));
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * ±CODE_RADIUS lines of source around a throwSite().
+ * {start, line, lines} or null; must never throw.
+ */
+function codeContext(frame) {
+	try {
 		return frame ? readWindow(frame.file, frame.line) : null;
 	} catch {
 		return null;
@@ -2761,15 +2879,26 @@ function stackHeader(error) {
 	}
 }
 
+/** the files a frame may name: JavaScript and TypeScript source */
+const SOURCE_FILE = /\.(?:[cm]?[jt]s|[jt]sx)$/;
+
+/** a path on another machine (\\host\share, //host/share): looking its file up would call that machine */
+const NETWORK_PATH = /^[\\/]{2}/;
+
 /**
- * The first "    at … (file:line:col)" frame that is a readable file.
+ * The first "    at … (file:line:col)" frame that names a file by its path.
  *
  * A stack opens with the error's message, and a message is the request's
  * words as often as the app's: `Invalid id: (.env:1:1)` must not make the
  * client open the file it names and send its lines as source context. So
  * the header is cut off first, only an indented `at …` line is a frame,
  * and its file must be absolute (V8 never writes a relative one) — any one
- * of the three stops a message that dresses up as a frame.
+ * of the three stops a message that dresses up as a frame. A message changed
+ * after the stack was captured leaves a header nobody can cut, so a frame
+ * names a source file (SOURCE_FILE) or it is none: whatever a message says,
+ * no .env, key or password file is opened or named. Nor is a file on
+ * another machine (NETWORK_PATH): a message that names one would have this
+ * one call it.
  */
 function topFrame(stack, header = '') {
 	let text = String(stack ?? '');
@@ -2797,7 +2926,8 @@ function topFrame(stack, header = '') {
 				continue;
 			}
 		}
-		if (isAbsolute(file) === false) {
+		// asked of the decoded path: a url's query could end in .js
+		if (isAbsolute(file) === false || NETWORK_PATH.test(file) || SOURCE_FILE.test(file) === false) {
 			continue;
 		}
 		return {file, line: Number(match[2])};
@@ -3150,6 +3280,7 @@ async function deliver(payloads, rateLimited) {
 		// (lowercase, its pattern, its cap), this only lists them
 		const tags = normalizeTags(config.tags);
 		for (const payload of payloads) {
+			payload.client = CLIENT;
 			if (config.release) {
 				payload.release = String(config.release).slice(0, 64);
 			}

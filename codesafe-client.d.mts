@@ -240,7 +240,8 @@ export function init(options: InitOptions): void;
 
 /**
  * Reports an error with its chain of causes. `priority` 0 to 7, default 3; one less severe than
- * init()'s `logLevel` is not sent. Never throws.
+ * init()'s `logLevel` is not sent. An error whose own `type` is `request.aborted`, a caller who hung up
+ * amid the body, is taken at 6 (INFO) at most. Never throws.
  */
 export function captureException(error: unknown, extra?: ReportExtra, priority?: number): Promise<void>;
 
