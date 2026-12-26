@@ -1,6 +1,6 @@
 {
 	"name": "@ovos-media/codesafe-client",
-	"version": "1.0.1",
+	"version": "1.0.2",
 	"private": true,
 	"description": "ovos codesafe for Node.js — from the first threat to the verified patch. Connects a service to codesafe, which detects the attacks on it and the errors in its code, shields against the attack pattern while the fix ships, and proves the fix held.",
 	"keywords": [
@@ -34,13 +34,17 @@
 	},
 	"files": [
 		"codesafe-client.mjs",
+		"codesafe-client.d.mts",
 		"shield.mjs",
+		"shield.d.mts",
 		"shield-wordpress.mjs",
+		"shield-wordpress.d.mts",
 		"CHANGELOG.md"
 	],
 	"sideEffects": false,
 	"scripts": {
-		"test": "node --test test/smoke.test.mjs",
+		"test": "node --test test/smoke.test.mjs test/declarations.test.mjs",
+		"test:types": "npx --yes --package typescript@6.0.3 tsc --project test/types",
 		"sync": "node tools/sync.mjs",
 		"sync:check": "node tools/sync.mjs --check"
 	},

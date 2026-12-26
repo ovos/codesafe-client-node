@@ -3,6 +3,24 @@
 Each entry names the wire string the client sends with every report (`CLIENT`, `node-client/<date>.<n>`),
 which is how a codesafe instance shows what a service runs.
 
+## 1.0.2
+
+2026-12-26. Wire string `node-client/2026.12.26.1`, as in 1.0.1: the three modules are the same files, byte for
+byte, so nothing changes in a running app.
+
+- **Type declarations.** Each module has its declarations beside it (`codesafe-client.d.mts`, `shield.d.mts`,
+  `shield-wordpress.d.mts`), so a TypeScript host no longer writes its own. They cover the client whole, and of
+  the Shield what a host or an adapter calls: the kernel with its store and consent, the middlewares, the
+  second look, `Facts`, `Verdict` and the witnesses of an armed request. The kernel's own steps are not
+  declared.
+- No entry point changes: TypeScript reads `name.d.mts` beside `name.mjs`, with a `moduleResolution` of
+  `node16`, `nodenext` or `bundler`. A CommonJS host that loads the package with `require()` needs `module`
+  set to `nodenext` (TypeScript 5.8 or newer) or `node20` (5.9 or newer).
+- A host that compiled against the package without types is checked from now on. What the declarations refuse
+  is a compile error where it was silent before: a kind `reportRefusal()` does not take, an option `init()`
+  does not read, an `authed` that answers something other than a boolean. A host that declares the package
+  itself keeps its own declarations until it removes them.
+
 ## 1.0.1
 
 2026-12-26. Wire string `node-client/2026.12.26.1`. The files are those of codesafe's development branch on that

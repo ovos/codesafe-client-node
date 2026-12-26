@@ -12,7 +12,7 @@ This package connects a Node.js service to codesafe. It judges each request agai
   and the installed npm packages (for the CVE sensor).
 - **Shield**: pulls the project's rules from codesafe and judges each request in the process, as a Koa or
   Express middleware. It observes by default and blocks only where the host says so.
-- **Zero dependencies.** Three ES modules; nothing is installed beside them.
+- **Zero dependencies.** Three ES modules with their TypeScript declarations; nothing is installed beside them.
 - **Never breaks the host.** Every failure is swallowed, and the Shield fails open: without a ruleset, or on
   anything thrown, the request passes.
 
@@ -23,13 +23,14 @@ The same rules are judged the same way by the PHP kernel in
 ## Contents
 
 - [Status](#status) · [Requirements](#requirements) · [Reporting errors](#reporting-errors) · [The Shield](#the-shield)
-- [What leaves the process](#what-leaves-the-process) · [Development](#development) · [Talk to us](#talk-to-us) · [License](#license)
+- [TypeScript](#typescript) · [What leaves the process](#what-leaves-the-process) · [Development](#development)
+- [Talk to us](#talk-to-us) · [License](#license)
 
 ## Status
 
-1.0.1 is the current version; [CHANGELOG.md](CHANGELOG.md) says what each version holds. A version is released
+1.0.2 is the current version; [CHANGELOG.md](CHANGELOG.md) says what each version holds. A version is released
 as a tag of this repository and not on the npm registry: install it with
-`npm install github:ovos/codesafe-client-node#v1.0.1`.
+`npm install github:ovos/codesafe-client-node#v1.0.2`.
 
 ## Requirements
 
@@ -149,6 +150,41 @@ answer is done. codesafe counts how many different requests one account was refu
 the account that keeps trying what it may not reach. `expressRefusals()` is the same for Express, and
 `reportRefused(request, response, userId)` is the call behind both.
 
+## TypeScript
+
+The type declarations ship beside the modules, so there is nothing to install and nothing to declare in the
+app. They cover the client whole, and of the Shield what a host or an adapter calls: the kernel with its store
+and consent, the middlewares, the second look, `Facts`, `Verdict` and the witnesses of an armed request.
+
+```ts
+import * as codesafe from '@ovos-media/codesafe-client';
+import {Kernel, Store, Consent, koaShield} from '@ovos-media/codesafe-client/shield';
+import type {ParameterizedContext} from 'koa';
+
+type AppContext = ParameterizedContext<{user?: {id: number; isStaff: boolean}}>;
+
+app.use(koaShield(kernel, {
+	consent,
+	ip: (ctx: AppContext) => codesafe.clientAddress(ctx.req),
+	authed: (ctx: AppContext) => ctx.state.user !== undefined,
+	staff: (ctx: AppContext) => ctx.state.user?.isStaff === true,
+}));
+```
+
+- No framework's types are needed. The functions a middleware takes get Koa's `ctx` or Express's `req` as
+  `any`: annotate them with your own type, as above, and what they answer is checked against it. `authed`
+  answers a boolean, since only `true` says signed in, so `(ctx: AppContext) => ctx.state.user` is a compile
+  error and not a caller who is never signed in. A function left without a type is not checked.
+- The words are checked too: `reportRefusal()` takes the kinds codesafe knows, `init()` the options it reads,
+  and the kernel's `report` hands over a kind the client takes.
+- `tsconfig.json` needs a `moduleResolution` that reads a package's `exports`: `node16`, `nodenext` or
+  `bundler`. A CommonJS host that loads the package with `require()` needs `module` set to `nodenext`
+  (TypeScript 5.8 or newer) or `node20` (5.9 or newer):
+
+```ts
+const codesafe = require('@ovos-media/codesafe-client') as typeof import('@ovos-media/codesafe-client');
+```
+
 ## What leaves the process
 
 - Secrets are removed before a report is sent: secret-named fields and query parameters, token-shaped path
@@ -164,6 +200,12 @@ the account that keeps trying what it may not reach. `expressRefusals()` is the 
 The three modules are developed and tested in the codesafe repository, beside the PHP kernel and against one
 conformance corpus, and copied here unchanged; this repository packages them. `npm test` checks that every
 entry point loads and exports its public names.
+
+The declaration files are written here, by hand. `npm test` holds each to its module without a compiler: what
+the module exports, the members of each class, the options a function reads and the words of each list. After
+new modules are copied in, it says which declaration no longer fits. `npm run test:types` compiles the hosts
+in [`test/types`](test/types) against the declarations; it fetches the compiler for that run, so the package
+itself stays without dependencies.
 
 ## Talk to us
 

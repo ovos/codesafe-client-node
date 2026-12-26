@@ -5,7 +5,7 @@
  */
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
-import {readFileSync} from 'node:fs';
+import {existsSync, readFileSync} from 'node:fs';
 import {test} from 'node:test';
 
 const CLIENT_FUNCTIONS = [
@@ -49,11 +49,15 @@ test('require() loads every entry point where Node supports it', {skip: process.
 	assert.equal(typeof require('@ovos-media/codesafe-client/shield-wordpress').Wordpress, 'function');
 });
 
-test('the package ships every file an entry point names', () => {
+test('the package ships every file an entry point names, and its declarations beside it', () => {
 	for (const [entry, file] of Object.entries(manifest.exports)) {
 		if (entry === './package.json') {
 			continue;
 		}
 		assert.ok(manifest.files.includes(file.replace('./', '')), entry);
+		// TypeScript reads the types of ./name.mjs off ./name.d.mts, so no entry point names them
+		const declarations = file.replace('./', '').replace(/\.mjs$/, '.d.mts');
+		assert.ok(manifest.files.includes(declarations), declarations);
+		assert.ok(existsSync(new URL(`../${declarations}`, import.meta.url)), declarations);
 	}
 });
