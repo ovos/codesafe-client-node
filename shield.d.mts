@@ -499,6 +499,9 @@ export class Facts {
 	static readonly ROLES_MAX: number;
 	static readonly ROLE: RegExp;
 	static readonly BODY_BYTES_MAX: number;
+	/** a host's name as a report may carry it, and its bytes at most */
+	static readonly HOST_NAME: RegExp;
+	static readonly HOST_NAME_MAX: number;
 	
 	/** the roles a host names, as the kernel reads a request by them; null for none */
 	static rolesOf(given: unknown): object | null;
@@ -559,6 +562,11 @@ export class Facts {
 	body(): string;
 	/** whether the body was longer than the kernel reads */
 	bodyWasCapped(): boolean;
+	/**
+	 * The host a report names its request by: the Host header without its port, or an HTTP/2 request's
+	 * `:authority`; '' unless it reads as a host's name or as an IPv6 address in its brackets.
+	 */
+	reportedHost(): string;
 }
 
 /** The three switches, read from the host's config on every request. */
@@ -711,6 +719,7 @@ export class Kernel {
 	static readonly KINDS: string;
 	static readonly KIND_CALLER: 'caller';
 	static readonly KIND_CALLER_UNKNOWN: 'caller-unknown';
+	static readonly KIND_CALLER_LATER: 'caller-later';
 	static readonly KIND_STAFF: 'staff';
 	static readonly HEADER_KINDS: string;
 	static readonly HEADER_PLATFORMS: string;
@@ -746,8 +755,11 @@ export class Kernel {
 	platforms: Platform[];
 	
 	store(): Store;
-	/** Whether the host tells who is signed in; null says nothing. A middleware sets it when it is built. */
-	callerTold(told: boolean | null): this;
+	/**
+	 * Whether the host tells who is signed in; null says nothing. `later` says that a host that tells does so at
+	 * a request's second look alone. A middleware sets it when it is built.
+	 */
+	callerTold(told: boolean | null, later?: boolean): this;
 	/** Whether the host tells which signed-in callers run the site. */
 	staffTold(told: boolean): this;
 	/** Something the host's own setup keeps from the kernel: logged once, and named at every pull. */
@@ -851,10 +863,49 @@ export class Armed {
 	reached(url: string): boolean;
 	/** The users witness: what the app changed of its users or its sign-up. */
 	user(word: UserWord): void;
+	/**
+	 * Whether what armed the request is a reason to hold it before the app runs it: a watching rule it matched, a
+	 * mark of any kind but a host's, or a host it named that is inside the site's own network.
+	 */
+	holdable(): boolean;
 	/** whether a witness spoke */
 	spoke(): boolean;
 	/** the witnesses that spoke */
 	witnesses(): Witness[];
+}
+
+/**
+ * A GraphQL document, read as far as a mark needs one: whether a value is a document whose strings are plain,
+ * where its arguments open, and the strings it holds.
+ */
+export class Graphql {
+	#private;
+	
+	/** the words an operation begins with where it does not begin with `{` */
+	static readonly OPERATIONS: string[];
+	/** the word a fragment begins with */
+	static readonly FRAGMENT: 'fragment';
+	/** the word before the type a fragment is of */
+	static readonly ON: 'on';
+	/** how deep selections, lists and objects may nest */
+	static readonly DEPTH: number;
+	/** the bytes of one request's documents that are read for their strings, over all of them */
+	static readonly STRINGS_BYTES: number;
+	
+	/**
+	 * Where the arguments of a GraphQL document open, the place of each `(`, when the value is a document whose
+	 * strings are plain; null for any other value. `seen.documents` is how many bytes a request's pass may still
+	 * read as GraphQL.
+	 */
+	static opens(value: unknown, seen?: {documents: number} | null): number[] | null;
+	/** whether a value is a GraphQL document whose strings are plain */
+	static plain(value: unknown): boolean;
+	/** a text with a blank where each of a document's arguments opens */
+	static closed(text: string, opens: number[]): string;
+	/** the strings a GraphQL document holds, each as its server hands it to the app; `limit` at most */
+	static strings(text: string, limit?: number): string[];
+	
+	constructor(text: string, cut: boolean);
 }
 
 /** Hold and ask: the question a kernel puts to codesafe about an armed request. The kernel's own: nothing a host calls. */

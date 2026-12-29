@@ -120,9 +120,11 @@
  * opt-in; codesafe gates by its per-project security_events switch,
  * never by a severity threshold. Its own rolling cap
  * (maxSecurityPerMinute, 60) keeps a credential-stuffing wave from turning
- * the reporter into the flood; the Shield's three kinds count against
- * maxShieldPerMinute (60) instead, so a flood the Shield sees cannot spend
- * the budget the app's own refusals need:
+ * the reporter into the flood. auth_success counts against a cap of its own
+ * (maxAuthSuccessPerMinute, 20), so the failed logins of such a wave cannot
+ * spend the report of the login that succeeds after them; the Shield's
+ * kinds count against maxShieldPerMinute (60), so a flood the Shield sees
+ * cannot spend the budget the app's own refusals need:
  *
  *   reportRefusal('auth_failure',
  *     'login failed for ' + proseName(username), contextFromRequest(req));
@@ -266,9 +268,13 @@ const DEFAULTS = {
 	// credential-stuffing wave is thousands of auth_failures a minute, and
 	// the reporter must not become the flood
 	maxSecurityPerMinute: 60,
-	// rolling-minute cap for the Shield's shield_observe / shield_block /
-	// shield_rate reports (shield.mjs) — a budget of their own, so a request
-	// flood tripping a rule cannot silence the app's own refusals above
+	// rolling-minute cap for reportRefusal('auth_success') — a budget of its
+	// own: the failed logins of such a wave spend the cap above, and the
+	// login that succeeds after them must still be reported
+	maxAuthSuccessPerMinute: 20,
+	// rolling-minute cap for the Shield's own reports, every kind that starts
+	// with shield_ (shield.mjs) — a budget of their own, so a request flood
+	// tripping a rule cannot silence the app's own refusals above
 	maxShieldPerMinute: 60,
 	// per-minute traffic rollups (codesafe's denominator layer) — opt-in
 	// here AND rollups_enabled on the project in codesafe; see observeRequest()
@@ -372,7 +378,7 @@ export async function announceRelease(release = '', options = {}) {
  * moved with every change that matters to codesafe, so PROJECTS shows which
  * copy a service runs (ovos-play vendors it)
  */
-export const CLIENT = 'node-client/2026.12.26.3';
+export const CLIENT = 'node-client/2026.12.28.1';
 
 /** the hello's rhythm: shortly after init, then daily; a refused one an hour later */
 const HELLO_FIRST_MS = 10000;
@@ -1524,7 +1530,8 @@ export async function report404(path, extra = {}) {
  * `priority` is the app's word on how much this one matters: omitted,
  * codesafe stores the kind's default (a refusal INFO); a MORE severe value
  * (0-7) is stored as given, a less severe one is ignored. Bypasses logLevel
- * (a refusal is a kind, not a severity) and rides its own rolling-minute cap. An unknown
+ * (a refusal is a kind, not a severity) and rides its kind's rolling-minute cap
+ * (allowKind()). An unknown
  * kind is a silent no-op — codesafe refuses those wholesale, and a typo
  * must not invent a category. The Shield's kinds handed over in one turn
  * of the event loop go in one POST (sendTogether()): shield.mjs's
@@ -1534,9 +1541,9 @@ export async function report404(path, extra = {}) {
 export async function reportRefusal(kind, message = '', extra = {}, priority = null) {
 	// the Shield's kinds ride a budget of their own: an attacker tripping a
 	// rule a thousand times a minute must not spend the one the app's own
-	// auth_failure / csrf_reject events need (the rollup hits count every match)
-	if (!config || !SECURITY_KINDS.includes(kind)
-		|| !(SHIELD_KINDS.includes(kind) ? allowShield() : allowSecurity())) {
+	// auth_failure / csrf_reject events need (the rollup hits count every match).
+	// auth_success rides one too, which the failed logins before it cannot spend
+	if (!config || !SECURITY_KINDS.includes(kind) || !allowKind(kind)) {
 		return;
 	}
 	
@@ -1836,6 +1843,27 @@ function allowSecurity() {
 	return true;
 }
 
+/** the one kind of the app's that counts against a window of its own */
+const AUTH_SUCCESS = 'auth_success';
+
+// rolling window for the auth_success reports, apart from allowSecurity()'s:
+// the failed logins of a guessing wave spend that one, and the login that
+// succeeds after them is the report that an account may have been taken
+let sentAuthSuccessTimes = [];
+
+/** true while the auth_success rolling window has room; false drops the event */
+function allowAuthSuccess() {
+	const now = Date.now();
+	while (sentAuthSuccessTimes.length > 0 && now - sentAuthSuccessTimes[0] > 60000) {
+		sentAuthSuccessTimes.shift();
+	}
+	if (sentAuthSuccessTimes.length >= config.maxAuthSuccessPerMinute) {
+		return false;
+	}
+	sentAuthSuccessTimes.push(now);
+	return true;
+}
+
 /** how much of a text scrubSecrets() reads: the scrubbing's bound, never the text's cap */
 const SCRUB_INPUT_MAX = 65536;
 
@@ -1880,6 +1908,18 @@ function allowShield() {
 	}
 	sentShieldTimes.push(now);
 	return true;
+}
+
+/**
+ * Whether the window a kind counts against has room: the Shield's for its kinds, auth_success's own, and the
+ * app's for every other kind. A call that answers true has spent one slot of that window
+ */
+function allowKind(kind) {
+	if (SHIELD_KINDS.includes(kind)) {
+		return allowShield();
+	}
+	
+	return kind === AUTH_SUCCESS ? allowAuthSuccess() : allowSecurity();
 }
 
 // the Shield's reports handed over in this turn of the event loop, posted together once it ends

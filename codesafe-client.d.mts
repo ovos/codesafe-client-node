@@ -135,8 +135,10 @@ export interface InitOptions {
 	maxPerMinute?: number;
 	/** report404() events a minute at most. Default 30. */
 	max404PerMinute?: number;
-	/** reportRefusal() events a minute at most. Default 60. */
+	/** reportRefusal() events a minute at most, `auth_success` counted apart. Default 60. */
 	maxSecurityPerMinute?: number;
+	/** reportRefusal('auth_success') events a minute at most: a wave of failed logins cannot spend them. Default 20. */
+	maxAuthSuccessPerMinute?: number;
 	/** the Shield's own reports a minute at most. Default 60. */
 	maxShieldPerMinute?: number;
 	/** send per-minute traffic counters, fed by observeRequest(). Default false. */

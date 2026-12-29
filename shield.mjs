@@ -38,7 +38,7 @@
  * judges (sync, over the cached ruleset: pass | observe | block, never a
  * response) and reports (through the host's sender as shield_observe /
  * shield_block / shield_rate, `matched` capped at 200 bytes, the request's
- * method, uri, ua and ip in the context keys the sender hoists; at most
+ * method, uri, host, ua and ip in the context keys the sender hoists; at most
  * Kernel.REPORTS_MAX of one request). The middlewares below hold a request's
  * reports until its response is done and then hand them over together, each
  * with the status the site answered and one trace id for the request, as
@@ -81,7 +81,9 @@
  * kernel reads both (Ruleset.blocks()); `observe-all` says a match that only
  * observes never ends judgement here. A host adapter adds `caller` or
  * `caller-unknown` (Kernel.callerTold()): whether it tells who is signed in;
- * a kernel whose host cannot is served the threat section to observe.
+ * a kernel whose host cannot is served the threat section to observe. One
+ * built with `later` and no `authed` adds `caller-later`: it tells at a
+ * request's second look alone.
  *
  * Virtual patches, as in PHP (kind `vpatch`): `{who, conditions: [{target,
  * decode, test, value, ci}]}`, every condition holding over the request as
@@ -1858,6 +1860,39 @@ export class Facts {
 		}
 		
 		return asciiLower(host.slice(0, end));
+	}
+	
+	/**
+	 * a host's name, as a report names one (reportedHost()): labels between single dots, each beginning and ending with
+	 * a letter or a digit, `_` and `-` inside — nothing a row's reader could take for more than a name (no blank,
+	 * slash, `@`, comma or quote)
+	 */
+	static HOST_NAME = /^[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?)*$/;
+	
+	/** the bytes of the longest name a report names a host by: the length a DNS name ends at */
+	static HOST_NAME_MAX = 253;
+	
+	/**
+	 * The host a report names its request by: host(), and for a request without a Host header the `:authority` an
+	 * HTTP/2 client sends in its place, read the same way (hostOf()); '' unless that is a host's name (HOST_NAME,
+	 * HOST_NAME_MAX) or an IPv6 address in its brackets. The visitor wrote it: it names the report's row, and this
+	 * kernel judges, lists and counts nothing by it (a rule reads host()). Node alone: a PHP sender names the
+	 * request's host itself
+	 */
+	reportedHost() {
+		let host = this.host();
+		if (host === '') {
+			// of the request the client sent: a sub-request carries headers of its own
+			host = Facts.hostOf(String(this.sent().headers[':authority'] ?? ''));
+		}
+		if (host.startsWith('[')) {
+			// an address between its brackets, and no zone behind it
+			const address = host.slice(1, -1);
+			
+			return host.endsWith(']') && isIPv6(address) && address.includes('%') === false ? host : '';
+		}
+		
+		return host.length <= Facts.HOST_NAME_MAX && Facts.HOST_NAME.test(host) ? host : '';
 	}
 	
 	/**
@@ -7169,6 +7204,12 @@ static DOOR = '/api/v1/shield';
 	 */
 	static KIND_CALLER_UNKNOWN = 'caller-unknown';
 	/**
+	 * named behind KIND_CALLER by a kernel whose host learns who is signed in at a request's second look alone (an adapter
+	 * built with `later` and no `authed`): it refuses a listed address where that look comes, and counts a request no
+	 * second look comes for. A door that does not know the word reads KIND_CALLER as before
+	 */
+	static KIND_CALLER_LATER = 'caller-later';
+	/**
 	 * named by a kernel whose host tells which signed-in callers run the site (staffTold()): the door serves it a rule for
 	 * everybody but staff as it stands (`lacks:staff`), a member judged as a visitor is; any other kernel is served that
 	 * rule for callers who are not signed in
@@ -7249,6 +7290,8 @@ static DOOR = '/api/v1/shield';
 	#misread = false;
 	/** whether the host tells who is signed in (callerTold()); null = nothing said */
 	#callerTold = null;
+	/** whether the host tells it at a request's second look alone (callerTold()) */
+	#callerLater = false;
 	/** whether the host tells which signed-in callers run the site (staffTold()) */
 	#staffTold = false;
 	/** what the host's setup keeps from the kernel, seen so far (hostSaid()) */
@@ -7312,11 +7355,14 @@ static DOOR = '/api/v1/shield';
 	 * nobody signs in answers false for all) — names KIND_CALLER, false — it
 	 * cannot tell — names KIND_CALLER_UNKNOWN, and codesafe then serves the
 	 * threat section to observe; null (or anything but a boolean) names
-	 * nothing (a kernel driven directly). A host adapter sets it when it is
-	 * built
+	 * nothing (a kernel driven directly). `later` says that a host that
+	 * tells does so at a request's second look alone, and the pull names
+	 * KIND_CALLER_LATER behind KIND_CALLER. A host adapter sets it when it
+	 * is built
 	 */
-	callerTold(told) {
+	callerTold(told, later = false) {
 		this.#callerTold = typeof told === 'boolean' ? told : null;
+		this.#callerLater = told === true && later === true;
 		
 		return this;
 	}
@@ -7367,14 +7413,19 @@ static DOOR = '/api/v1/shield';
 			.map((rule) => rule.id);
 	}
 	
-	/** what the pull names in X-Shield-Kinds: KINDS, the caller word when the host said one (callerTold()), and KIND_STAFF where it tells its staff (staffTold()) */
+	/**
+	 * what the pull names in X-Shield-Kinds: KINDS, the caller word when the host said one (callerTold()), KIND_CALLER_LATER
+	 * behind it where the host tells at a second look alone, and KIND_STAFF where it tells its staff (staffTold())
+	 */
 	kinds() {
 		const staff = this.#staffTold ? `,${Kernel.KIND_STAFF}` : '';
 		if (this.#callerTold === null) {
 			return Kernel.KINDS + staff;
 		}
 		
-		return Kernel.KINDS + ',' + (this.#callerTold ? Kernel.KIND_CALLER : Kernel.KIND_CALLER_UNKNOWN) + staff;
+		const later = this.#callerLater ? `,${Kernel.KIND_CALLER_LATER}` : '';
+		
+		return Kernel.KINDS + ',' + (this.#callerTold ? Kernel.KIND_CALLER : Kernel.KIND_CALLER_UNKNOWN) + later + staff;
 	}
 	
 	/**
@@ -7763,8 +7814,8 @@ static DOOR = '/api/v1/shield';
 	/**
 	 * The marks one value carries, or null for none: `kinds` in Armed's words, the value itself, the host it names
 	 * and the seconds it asks a database to sleep. Only the first Armed.VALUE_BYTES bytes are read. `seen.references`
-	 * is how many character references the request's pass may still decode (markup()); without it a value alone is
-	 * read whole
+	 * is how many character references the request's pass may still decode (markup()) and `seen.documents` how many
+	 * bytes it may still read as GraphQL (Graphql.opens()); without `seen` a value alone is read whole
 	 */
 	static markOf(value, host, seen = null, roles = null) {
 		const text = value.length > Armed.VALUE_BYTES ? value.slice(0, Armed.VALUE_BYTES) : value;
@@ -7774,7 +7825,12 @@ static DOOR = '/api/v1/shield';
 			return role === '' ? null : {kinds: [Armed.MARK_ROLE], value, host: '', asked: 0, role};
 		}
 		const kinds = [];
-		if (/['"]/.test(text) && Armed.SQL_WORD.test(text)) {
+		const quoted = /['"]/.test(text) && Armed.SQL_WORD.test(text);
+		const marked = Kernel.markup(text, seen);
+		// a GraphQL document with plain strings, read only for a mark it can answer: where its arguments open
+		const opens = quoted || marked ? Graphql.opens(value, seen) : null;
+		// its quotes are the document's own
+		if (quoted && opens === null) {
 			kinds.push(Armed.MARK_SQL);
 		}
 		const found = Armed.SLEEP.exec(text);
@@ -7793,7 +7849,8 @@ static DOOR = '/api/v1/shield';
 		if (Armed.OBJECT.test(text)) {
 			kinds.push(Armed.MARK_OBJECT);
 		}
-		if (Kernel.markup(text, seen)) {
+		// the name where its arguments open is an argument's and begins no link; a reference may write markup
+		if (marked && (opens === null || text.includes('&') || Kernel.markup(Graphql.closed(text, opens)))) {
 			kinds.push(Armed.MARK_MARKUP);
 		}
 		const url = Kernel.urlHost(text);
@@ -7872,7 +7929,7 @@ static DOOR = '/api/v1/shield';
 		};
 		const host = facts.host();
 		const marks = [];
-		const seen = {values: 0, visits: 0, references: Armed.REFERENCES_MAX};
+		const seen = {values: 0, visits: 0, references: Armed.REFERENCES_MAX, documents: Armed.DOCUMENT_BYTES};
 		for (const [bag, fields] of Object.entries(bags)) {
 			if (typeof fields === 'object' && fields !== null) {
 				Kernel.#marksIn(bag, fields, '', 1, host, marks, seen, facts.roles);
@@ -8038,7 +8095,8 @@ static DOOR = '/api/v1/shield';
 	hold(armed, facts, consent, now = Math.floor(Date.now() / 1000), refuses = true) {
 		try {
 			const why = Kernel.holds(facts);
-			if (why.length === 0 || this.reporter === null || consent?.active?.() !== true) {
+			// a request that only names another site's address is armed for the fetch witness and runs
+			if (why.length === 0 || armed.holdable() === false || this.reporter === null || consent?.active?.() !== true) {
 				return null;
 			}
 			const limits = facts.limits();
@@ -9764,9 +9822,10 @@ static DOOR = '/api/v1/shield';
 			...(tags.length > 0 ? {tags} : {}),
 			...(pulledAt !== undefined ? {pulled_at: pulledAt} : {}),
 			// the request, in the reserved context keys codesafe-client hoists
-			// (and scrubs: the uri through its url scrubber) — what codesafe's
-			// reputation credits the event to, as it does a PHP sender's. The
-			// ip only as Facts kept it: an address, else nothing
+			// (and scrubs: the uri through its url scrubber): codesafe's
+			// reputation credits the event to the ip, as it does a PHP sender's,
+			// and the host names the row. The ip only as Facts kept it: an
+			// address, else nothing
 			...Kernel.#requestOf(facts),
 		};
 	}
@@ -9861,10 +9920,15 @@ static DOOR = '/api/v1/shield';
 		return facts.json !== null && typeof facts.json === 'object' && Kernel.#holdsSecret(facts.json) === false;
 	}
 	
-	/** {method, uri, ua, ip} of a report — a key left out when the request has none */
+	/** {method, uri, host, ua, ip} of a report — a key left out when the request has none */
 	static #requestOf(facts) {
 		// the raw uri, as the visitor sent it; the user agent capped at 512 chars
 		const request = {method: facts.method, uri: facts.rawUri};
+		// the site the visitor asked for: without it the sender names the machine the app runs on
+		const host = facts.reportedHost();
+		if (host !== '') {
+			request.host = host;
+		}
 		const ua = fromBytes(facts.ua).slice(0, 512);
 		if (ua !== '') {
 			request.ua = ua;
@@ -11462,22 +11526,58 @@ static DOOR = '/api/v1/shield';
 	
 	/**
 	 * The json-values target's values (TARGET_JSON_VALUES): every scalar of the JSON body as the json: target reads
-	 * one, in the document's order, JSON_VALUES_READ at most; a document that is one string is that string. A body the
-	 * kernel did not read whole has no document (Facts' json), so it gives none — the PHP twin's
+	 * one, in the document's order; a document that is one string is that string. A body the kernel did not read whole
+	 * has no document (Facts' json), so it gives none. Behind them the strings of the GraphQL documents the request
+	 * carries (#documents()), each as its server hands it to the app (Graphql.strings()): written into a document, a
+	 * value is no JSON value, and an escape of GraphQL's hides it from whoever reads the document as one text.
+	 * JSON_VALUES_READ values in all, so the strings fill what the body's values leave, and Graphql.STRINGS_BYTES of
+	 * documents at most: behind either a string is unread — the PHP twin's
 	 *
 	 * @returns {string[]}
 	 */
 	static jsonValues(facts) {
 		const json = facts.json;
-		if (typeof json === 'string') {
-			return [toBytes(json)];
-		}
 		const values = [];
-		if (json !== null && typeof json === 'object') {
+		if (typeof json === 'string') {
+			values.push(toBytes(json));
+		} else if (json !== null && typeof json === 'object') {
 			Kernel.#leaves(json, values, JSON_VALUES_READ);
+		}
+		const read = new Set();
+		let bytes = Graphql.STRINGS_BYTES;
+		for (const text of Kernel.#documents(facts)) {
+			if (values.length >= JSON_VALUES_READ || bytes <= 0) {
+				break;
+			}
+			// a batch that sends one document twenty times has it read once
+			if (read.has(text)) {
+				continue;
+			}
+			read.add(text);
+			const part = text.length > bytes ? text.slice(0, bytes) : text;
+			bytes -= part.length;
+			values.push(...Graphql.strings(part, JSON_VALUES_READ - values.length));
 		}
 		
 		return values;
+	}
+	
+	/**
+	 * The texts a request may carry a GraphQL document in, one after the other as they are asked for: the JSON body's
+	 * own `query`, the `query` of each member one level down (a list of requests sent as one), then the request's own
+	 * `query` parameter: in the address, in a form, or in the host's request bag (#requested()). A batch's document is
+	 * the batch's to read, once: a sub-request reads its own alone. Whether one is a document, Graphql.strings() says —
+	 * the PHP twin's documents()
+	 */
+	static *#documents(facts) {
+		const json = facts.json;
+		for (const node of json !== null && typeof json === 'object' ? [json, ...Object.values(json)] : []) {
+			if (node !== null && typeof node === 'object' && Object.hasOwn(node, 'query') && typeof node.query === 'string') {
+				yield toBytes(node.query);
+			}
+		}
+		// the request's own: with the batch's, a batch of a thousand would read one document a thousand times
+		yield* facts.kept('own:request:query', () => Kernel.#own('request:query', facts));
 	}
 	
 	/**
@@ -14357,7 +14457,7 @@ export function koaShield(kernel, {consent, authed = null, session = null, user 
 	// the pull says whether this host tells who is signed in: without `authed` codesafe serves the threat addresses to count only;
 	// a host that judges a request twice tells it at the second look
 	const tells = later === true || typeof authed === 'function';
-	kernel?.callerTold?.(tells);
+	kernel?.callerTold?.(tells, later === true && typeof authed !== 'function');
 	if (typeof staff === 'function') {
 		kernel?.staffTold?.(true);
 	}
@@ -14464,7 +14564,7 @@ export function expressShield(kernel, {consent, authed = null, session = null, u
 	// the pull says whether this host tells who is signed in: without `authed` codesafe serves the threat addresses to count only;
 	// a host that judges a request twice tells it at the second look
 	const tells = later === true || typeof authed === 'function';
-	kernel?.callerTold?.(tells);
+	kernel?.callerTold?.(tells, later === true && typeof authed !== 'function');
 	if (typeof staff === 'function') {
 		kernel?.staffTold?.(true);
 	}
@@ -14563,6 +14663,681 @@ export function expressShield(kernel, {consent, authed = null, session = null, u
 }
 
 /**
+ * A GraphQL document, read as far as a mark needs one (Kernel.markOf()): whether a value is a document whose
+ * strings are plain, and where its arguments open. The quotes in such a value are the document's own and the
+ * words around them its fields' names, so a quote beside a word of SQL says nothing of its caller. And the name
+ * behind the `(` of its arguments is an argument's, so `(data:` there begins no link.
+ *
+ * The grammar is read, not the tokens alone, so that what passes is a statement nowhere a value is put into SQL.
+ * In no quotes it is none: each string stands behind a name and a colon, in parentheses. In a statement's single
+ * quotes it ends nothing, for it holds none. In double quotes what a statement would run is the strings, and a
+ * plain one holds no quote, no backslash, no control byte, nothing that opens a comment in SQL and no word of
+ * SQL. A comment holds no quote and no backslash. A page reads a link at a value's beginning or behind the `=`
+ * of an attribute: a document begins with `{` or a word of its own, and no `=` stands before its arguments. Read
+ * as bytes, a character a byte
+ */
+export class Graphql {
+	/** the words an operation begins with where it does not begin with `{`, and the one a fragment does */
+	static OPERATIONS = ['query', 'mutation', 'subscription'];
+	static FRAGMENT = 'fragment';
+	/** the word before the type a fragment is of */
+	static ON = 'on';
+	/** how deep selections, lists and objects may nest */
+	static DEPTH = 32;
+	/** the bytes of one request's documents that are read for their strings (strings()), over all of them */
+	static STRINGS_BYTES = 32768;
+	/** a number as a document writes one, and the bytes one is written with */
+	static #NUMBER = /-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?/y;
+	static #NUMBER_BYTES = /[-+.0-9eE]*/y;
+	#text;
+	#end;
+	/** the text is the beginning of a longer one */
+	#cut;
+	#at = 0;
+	/** the cut text ended amid a document: what was read is one's beginning */
+	#over = false;
+	/** a comment held a quote or a backslash */
+	#spoilt = false;
+	#depth = 0;
+	/** what the strings hold, a line each */
+	#strings = '';
+	/** where arguments open: the place of each `(` */
+	#opens = [];
+	
+	constructor(text, cut) {
+		this.#text = text;
+		this.#end = text.length;
+		this.#cut = cut;
+	}
+	
+	/**
+	 * Where the arguments of a GraphQL document open, the place of each `(`, when the value is a document whose
+	 * strings are plain; null for any other value. Only the first Armed.VALUE_BYTES bytes are read: a longer value
+	 * may end anywhere, a shorter one is a whole document. `seen.documents` is how many bytes a request's pass may
+	 * still read as GraphQL: a value that no longer fits in them is not read
+	 */
+	static opens(value, seen = null) {
+		const cut = value.length > Armed.VALUE_BYTES;
+		const text = cut ? value.slice(0, Armed.VALUE_BYTES) : value;
+		if (seen !== null && text.length > seen.documents) {
+			return null;
+		}
+		const reader = new Graphql(text, cut);
+		const read = reader.#document();
+		if (seen !== null) {
+			// what was read counts, a document or not
+			seen.documents -= reader.#at;
+		}
+		const plain = read && reader.#spoilt === false && Armed.SQL_WORD.test(reader.#strings) === false;
+		
+		return plain ? reader.#opens : null;
+	}
+	
+	/** whether a value is a GraphQL document whose strings are plain */
+	static plain(value) {
+		return Graphql.opens(value) !== null;
+	}
+	
+	/** a text with a blank where each of a document's arguments opens: what it holds beside their first names */
+	static closed(text, opens) {
+		const bytes = text.split('');
+		for (const at of opens) {
+			bytes[at] = ' ';
+		}
+		
+		return bytes.join('');
+	}
+	
+	/**
+	 * The strings a GraphQL document holds, in its order, each as its server hands it to the app: every escape decoded,
+	 * a block string without the indent its lines share and without its blank first and last lines. Read by tokens,
+	 * not by the grammar: `"`, `"""` and `#` alone say where a string stands, so whatever a server's lexer reads as a
+	 * string is one here, and what stands between them is passed over unread. [] for a text with no `{` outside its
+	 * strings and comments: every operation and every fragment has one, so such a text is no document (a search field
+	 * named `query`). `limit` strings at most; one the text ends in is none. Bytes in, bytes out, a character a byte —
+	 * the PHP twin's strings()
+	 *
+	 * @returns {string[]}
+	 */
+	static strings(text, limit = Infinity) {
+		// no string without a quote, and no document without a `{`
+		if (text.includes('"') === false || text.includes('{') === false) {
+			return [];
+		}
+		const found = [];
+		const end = text.length;
+		let braced = false;
+		let at = 0;
+		// to the limit, and on to a `{` where none stood yet: that alone says whether what was found counts
+		while (at < end && (found.length < limit || braced === false)) {
+			const byte = text.charCodeAt(at);
+			if (byte === 0x23) {
+				// a comment runs to its line's end, its quotes with it
+				at = Graphql.#lineEnd(text, at + 1, end);
+				continue;
+			}
+			if (byte !== 0x22) {
+				braced ||= byte === 0x7b;
+				at++;
+				continue;
+			}
+			const block = text.startsWith('"""', at);
+			const close = block ? Graphql.#blockEnd(text, at + 3) : Graphql.#stringEnd(text, at + 1);
+			if (close === -1) {
+				break;
+			}
+			if (found.length < limit) {
+				found.push(block ? Graphql.#block(text, at + 3, close) : Graphql.#unescaped(text.slice(at + 1, close)));
+			}
+			at = close + (block ? 3 : 1);
+		}
+		
+		return braced ? found : [];
+	}
+	
+	/** where the line ends that `from` stands in: at its `\n` or `\r`, or at `end` */
+	static #lineEnd(text, from, end) {
+		let at = from;
+		while (at < end && text.charCodeAt(at) !== 0x0a && text.charCodeAt(at) !== 0x0d) {
+			at++;
+		}
+		
+		return at;
+	}
+	
+	/** where the string that opened before `from` closes, -1 where the text ends first; a backslash takes the byte behind it along */
+	static #stringEnd(text, from) {
+		for (let at = from; at < text.length; at++) {
+			const byte = text.charCodeAt(at);
+			if (byte === 0x22) {
+				return at;
+			}
+			at += byte === 0x5c ? 1 : 0;
+		}
+		
+		return -1;
+	}
+	
+	/** where the block string that opened before `from` closes, -1 where the text ends first; `\"""` closes none */
+	static #blockEnd(text, from) {
+		for (let at = from; ;) {
+			const close = text.indexOf('"""', at);
+			if (close === -1 || text.charCodeAt(close - 1) !== 0x5c) {
+				return close;
+			}
+			at = close + 3;
+		}
+	}
+	
+	/**
+	 * The value of the block string written from `from` to `to`: `\"""` is `"""`, the indent its lines share is taken
+	 * off each but the first, which stands behind the quotes, and the blank lines at both ends go. Taking the indent
+	 * off can make a pattern match that the text as written does not, so it is taken off as a server takes it off
+	 */
+	static #block(text, from, to) {
+		let common = Infinity;
+		let first = -1;
+		let last = -1;
+		// line by line: the indent the lines share, and the first and the last line that is not blank
+		for (let line = 0, at = from; at <= to; line++) {
+			const dent = Graphql.#indentEnd(text, at, to);
+			const stop = Graphql.#lineEnd(text, dent, to);
+			if (dent < stop) {
+				first = first === -1 ? line : first;
+				last = line;
+				common = line > 0 && dent - at < common ? dent - at : common;
+			}
+			at = Graphql.#lineBehind(text, stop, to);
+		}
+		if (last === -1) {
+			return '';
+		}
+		// no line is kept longer than it is written
+		const bytes = Buffer.allocUnsafe(to - from);
+		let size = 0;
+		for (let line = 0, at = from; line <= last; line++) {
+			const stop = Graphql.#lineEnd(text, at, to);
+			if (line > first) {
+				bytes[size++] = 0x0a;
+			}
+			// the first line stands behind the quotes and keeps its blanks
+			for (let byte = line === 0 ? at : Math.min(at + common, stop); line >= first && byte < stop; byte++) {
+				bytes[size++] = text.charCodeAt(byte);
+			}
+			at = Graphql.#lineBehind(text, stop, to);
+		}
+		
+		return bytes.toString('latin1', 0, size).replaceAll('\\"""', '"""');
+	}
+	
+	/** where the blanks and tabs end that stand at `from` */
+	static #indentEnd(text, from, end) {
+		let at = from;
+		while (at < end && (text.charCodeAt(at) === 0x20 || text.charCodeAt(at) === 0x09)) {
+			at++;
+		}
+		
+		return at;
+	}
+	
+	/** where the line begins behind the one that ends at `stop`, `\r\n` being one line's end; past `end` where it was the last */
+	static #lineBehind(text, stop, end) {
+		if (stop >= end) {
+			return end + 1;
+		}
+		
+		return stop + (text.charCodeAt(stop) === 0x0d && stop + 1 < end && text.charCodeAt(stop + 1) === 0x0a ? 2 : 1);
+	}
+	
+	/** a string's value, each escape decoded; a backslash that begins none stays, and what stands behind it is read on */
+	static #unescaped(raw) {
+		if (raw.includes('\\') === false) {
+			return raw;
+		}
+		// no escape is written shorter than the bytes it stands for
+		const bytes = Buffer.allocUnsafe(raw.length);
+		let size = 0;
+		for (let at = 0; at < raw.length; at++) {
+			const byte = raw.charCodeAt(at);
+			if (byte !== 0x5c) {
+				bytes[size++] = byte;
+				continue;
+			}
+			const letter = raw.charCodeAt(at + 1);
+			const simple = Graphql.#escaped(letter);
+			if (simple !== -1) {
+				bytes[size++] = simple;
+				at++;
+				continue;
+			}
+			const [point, length] = letter === 0x75 ? Graphql.#unicode(raw, at) : [0, 0];
+			if (length === 0) {
+				bytes[size++] = 0x5c;
+				continue;
+			}
+			size = Graphql.#utf8(bytes, size, point);
+			at += length - 1;
+		}
+		
+		return bytes.toString('latin1', 0, size);
+	}
+	
+	/** the byte a backslash and one letter stand for, by the letter's byte; -1 where the two are no escape */
+	static #escaped(letter) {
+		switch (letter) {
+			case 0x22: case 0x5c: case 0x2f: return letter;
+			case 0x62: return 0x08;
+			case 0x66: return 0x0c;
+			case 0x6e: return 0x0a;
+			case 0x72: return 0x0d;
+			case 0x74: return 0x09;
+			default: return -1;
+		}
+	}
+	
+	/**
+	 * The character of the escape that stands at `slash` — `\uXXXX`, two of them that are one character's pair, or
+	 * `\u{…}` with any number of digits — and how long it is written; [0, 0] where none stands there. Half a pair
+	 * is no character: the replacement character stands for it
+	 */
+	static #unicode(raw, slash) {
+		if (raw.charCodeAt(slash + 2) === 0x7b) {
+			let at = slash + 3;
+			let point = 0;
+			// no character's number is above 0x10ffff, so a number that passed it is read no further
+			for (let digit = Graphql.#hex(raw.charCodeAt(at)); digit !== -1 && point <= 0x10ffff; digit = Graphql.#hex(raw.charCodeAt(++at))) {
+				point = point * 16 + digit;
+			}
+			if (at === slash + 3 || raw.charCodeAt(at) !== 0x7d || point > 0x10ffff) {
+				return [0, 0];
+			}
+			
+			return [point >= 0xd800 && point <= 0xdfff ? 0xfffd : point, at + 1 - slash];
+		}
+		const point = Graphql.#hex4(raw, slash + 2);
+		if (point === -1) {
+			return [0, 0];
+		}
+		const paired = point >= 0xd800 && point <= 0xdbff && raw.charCodeAt(slash + 6) === 0x5c && raw.charCodeAt(slash + 7) === 0x75;
+		const low = paired ? Graphql.#hex4(raw, slash + 8) : -1;
+		if (low >= 0xdc00 && low <= 0xdfff) {
+			return [0x10000 + ((point - 0xd800) << 10) + (low - 0xdc00), 12];
+		}
+		
+		return [point >= 0xd800 && point <= 0xdfff ? 0xfffd : point, 6];
+	}
+	
+	/** the number four hex digits write at a place, -1 where they do not stand there */
+	static #hex4(raw, at) {
+		let point = 0;
+		for (let digit = 0; digit < 4; digit++) {
+			const value = Graphql.#hex(raw.charCodeAt(at + digit));
+			if (value === -1) {
+				return -1;
+			}
+			point = point * 16 + value;
+		}
+		
+		return point;
+	}
+	
+	/** a hex digit's value by its byte, -1 for any other byte and past a text's end */
+	static #hex(byte) {
+		if (byte >= 0x30 && byte <= 0x39) {
+			return byte - 0x30;
+		}
+		const letter = byte | 0x20;
+		
+		return letter >= 0x61 && letter <= 0x66 ? letter - 0x57 : -1;
+	}
+	
+	/** a character written as UTF-8 into `bytes` at `size`; the size behind it */
+	static #utf8(bytes, size, point) {
+		let at = size;
+		if (point < 0x80) {
+			bytes[at++] = point;
+		} else if (point < 0x800) {
+			bytes[at++] = 0xc0 | (point >> 6);
+			bytes[at++] = 0x80 | (point & 0x3f);
+		} else if (point < 0x10000) {
+			bytes[at++] = 0xe0 | (point >> 12);
+			bytes[at++] = 0x80 | ((point >> 6) & 0x3f);
+			bytes[at++] = 0x80 | (point & 0x3f);
+		} else {
+			bytes[at++] = 0xf0 | (point >> 18);
+			bytes[at++] = 0x80 | ((point >> 12) & 0x3f);
+			bytes[at++] = 0x80 | ((point >> 6) & 0x3f);
+			bytes[at++] = 0x80 | (point & 0x3f);
+		}
+		
+		return at;
+	}
+	
+	/** one definition at least, and nothing else. Every reader below answers #over where it fails: true past a cut */
+	#document() {
+		let definitions = 0;
+		for (;;) {
+			if (this.#peek() === -1) {
+				return definitions > 0;
+			}
+			if (this.#definition() === false) {
+				return false;
+			}
+			if (this.#over) {
+				return true;
+			}
+			definitions++;
+		}
+	}
+	
+	/** a selection alone, an operation or a fragment */
+	#definition() {
+		if (this.#peek() === 0x7b) {
+			return this.#selections();
+		}
+		const word = this.#name();
+		if (word === Graphql.FRAGMENT) {
+			const name = this.#name();
+			if (name === '' || name === Graphql.ON || this.#name() !== Graphql.ON || this.#name() === '') {
+				return this.#over;
+			}
+			
+			return this.#directives(false) && this.#selections();
+		}
+		if (Graphql.OPERATIONS.includes(word) === false) {
+			return this.#over;
+		}
+		// an operation may carry a name
+		this.#name();
+		if (this.#peek() === 0x28 && this.#variables() === false) {
+			return false;
+		}
+		
+		return this.#directives(false) && this.#selections();
+	}
+	
+	/** `{`, one selection at least, `}` */
+	#selections() {
+		if (this.#take(0x7b) === false || ++this.#depth > Graphql.DEPTH) {
+			return this.#over;
+		}
+		let count = 0;
+		for (;;) {
+			if (this.#take(0x7d)) {
+				this.#depth--;
+				
+				return count > 0;
+			}
+			if (this.#over || this.#selection() === false) {
+				return this.#over;
+			}
+			count++;
+		}
+	}
+	
+	/** a field, with or without another name before it, or a spread */
+	#selection() {
+		if (this.#peek() === 0x2e) {
+			return this.#spread();
+		}
+		if (this.#name() === '' || (this.#take(0x3a) && this.#name() === '')) {
+			return this.#over;
+		}
+		if (this.#peek() === 0x28 && this.#arguments(false) === false) {
+			return false;
+		}
+		
+		return this.#directives(false) && (this.#peek() !== 0x7b || this.#selections());
+	}
+	
+	/** `...` and a fragment's name, or a selection of a type's own */
+	#spread() {
+		const text = this.#text;
+		if (text.startsWith('...', this.#at) === false) {
+			// a cut may fall amid the dots
+			const dots = text.slice(this.#at);
+			this.#over = this.#cut && (dots === '.' || dots === '..');
+			
+			return this.#over;
+		}
+		this.#at += 3;
+		const name = this.#name();
+		if (name !== '' && name !== Graphql.ON) {
+			return this.#directives(false);
+		}
+		if (name === Graphql.ON && this.#name() === '') {
+			return this.#over;
+		}
+		
+		return this.#directives(false) && this.#selections();
+	}
+	
+	/** `(`, one `name: value` at least, `)`; a constant one holds no variable */
+	#arguments(constant) {
+		this.#opens.push(this.#at);
+		this.#at++;
+		let count = 0;
+		for (;;) {
+			if (this.#take(0x29)) {
+				return count > 0;
+			}
+			if (this.#over || this.#name() === '' || this.#take(0x3a) === false || this.#value(constant) === false) {
+				return this.#over;
+			}
+			count++;
+		}
+	}
+	
+	/** `(`, one `$name: type` at least, each with or without `= value` and directives, `)` */
+	#variables() {
+		this.#at++;
+		let count = 0;
+		for (;;) {
+			if (this.#take(0x29)) {
+				return count > 0;
+			}
+			const typed = this.#over === false && this.#take(0x24) && this.#name() !== '' && this.#take(0x3a) && this.#type();
+			if (typed === false || (this.#take(0x3d) && this.#value(true) === false) || this.#directives(true) === false) {
+				return this.#over;
+			}
+			count++;
+		}
+	}
+	
+	/** a type's name or a list of a type, each with or without `!` */
+	#type() {
+		if (this.#take(0x5b)) {
+			if (++this.#depth > Graphql.DEPTH || this.#type() === false || this.#take(0x5d) === false) {
+				return this.#over;
+			}
+			this.#depth--;
+		} else if (this.#name() === '') {
+			return this.#over;
+		}
+		this.#take(0x21);
+		
+		return true;
+	}
+	
+	/** any number of `@name`, each with or without arguments */
+	#directives(constant) {
+		while (this.#take(0x40)) {
+			if (this.#name() === '') {
+				return this.#over;
+			}
+			if (this.#peek() === 0x28 && this.#arguments(constant) === false) {
+				return false;
+			}
+		}
+		
+		return true;
+	}
+	
+	/** a string, a number, a list, an object, a name (an enum's value, true, false, null) or, in no constant, a variable */
+	#value(constant) {
+		const byte = this.#peek();
+		if (byte === 0x22) {
+			return this.#string();
+		}
+		if (byte === 0x2d || (byte >= 0x30 && byte <= 0x39)) {
+			return this.#number();
+		}
+		if (byte === 0x5b || byte === 0x7b) {
+			return this.#nested(byte, constant);
+		}
+		if (byte === 0x24) {
+			if (constant) {
+				return false;
+			}
+			this.#at++;
+		}
+		
+		return this.#name() !== '' || this.#over;
+	}
+	
+	/** a list's values or an object's `name: value`, to the bracket that closes the one it opened with */
+	#nested(open, constant) {
+		this.#at++;
+		if (++this.#depth > Graphql.DEPTH) {
+			return false;
+		}
+		for (;;) {
+			// `]` and `}` stand two behind `[` and `{`
+			if (this.#take(open + 2)) {
+				this.#depth--;
+				
+				return true;
+			}
+			const named = open === 0x5b || (this.#name() !== '' && this.#take(0x3a));
+			if (this.#over || named === false || this.#value(constant) === false) {
+				return this.#over;
+			}
+		}
+	}
+	
+	/** a plain string, kept for the look at its words; a block string is none, it holds what it likes */
+	#string() {
+		const text = this.#text;
+		if (text.startsWith('"""', this.#at)) {
+			return false;
+		}
+		const from = this.#at + 1;
+		let stop = from;
+		for (; stop < this.#end; stop++) {
+			const byte = text.charCodeAt(stop);
+			if (byte === 0x22) {
+				break;
+			}
+			// a quote, a backslash, a control byte or `#`
+			if (byte < 0x20 || byte === 0x27 || byte === 0x5c || byte === 0x60 || byte === 0x23) {
+				return false;
+			}
+		}
+		const held = text.slice(from, stop);
+		if (held.includes('--') || held.includes('/*')) {
+			return false;
+		}
+		this.#strings += `\n${held}`;
+		// one the cut text ends in is read as far as it goes
+		this.#over = stop === this.#end && this.#cut;
+		this.#at = Math.min(stop + 1, this.#end);
+		
+		return stop < this.#end || this.#over;
+	}
+	
+	/** a number, with no letter and no digit right behind it */
+	#number() {
+		const text = this.#text;
+		Graphql.#NUMBER_BYTES.lastIndex = this.#at;
+		Graphql.#NUMBER_BYTES.test(text);
+		// a cut may fall amid a number
+		if (this.#cut && Graphql.#NUMBER_BYTES.lastIndex === this.#end) {
+			this.#at = this.#end;
+			this.#over = true;
+			
+			return true;
+		}
+		Graphql.#NUMBER.lastIndex = this.#at;
+		if (Graphql.#NUMBER.test(text) === false) {
+			return false;
+		}
+		this.#at = Graphql.#NUMBER.lastIndex;
+		const next = this.#at < this.#end ? text.charCodeAt(this.#at) : -1;
+		
+		return Graphql.#nameByte(next, true) === false;
+	}
+	
+	/** the name that stands next, '' for none; one the cut text ends in may be the beginning of any */
+	#name() {
+		if (Graphql.#nameByte(this.#peek(), false) === false) {
+			return '';
+		}
+		const text = this.#text;
+		let stop = this.#at + 1;
+		while (stop < this.#end && Graphql.#nameByte(text.charCodeAt(stop), true)) {
+			stop++;
+		}
+		const name = text.slice(this.#at, stop);
+		this.#at = stop;
+		this.#over = stop === this.#end && this.#cut;
+		
+		return name;
+	}
+	
+	/** whether the byte stands next, which is then passed */
+	#take(byte) {
+		if (this.#peek() !== byte) {
+			return false;
+		}
+		this.#at++;
+		
+		return true;
+	}
+	
+	/** the byte that stands next, blanks, commas and comments passed over; -1 at the end and at a comment that is spoilt */
+	#peek() {
+		const text = this.#text;
+		const end = this.#end;
+		let at = this.#at;
+		while (at < end) {
+			const byte = text.charCodeAt(at);
+			if (byte === 0x20 || byte === 0x0a || byte === 0x09 || byte === 0x0d || byte === 0x2c) {
+				at++;
+				continue;
+			}
+			if (byte !== 0x23) {
+				this.#at = at;
+				
+				return byte;
+			}
+			// a comment runs to its line's end
+			const comment = at;
+			for (at++; at < end; at++) {
+				const held = text.charCodeAt(at);
+				if (held === 0x0a || held === 0x0d) {
+					break;
+				}
+				if (held === 0x22 || held === 0x27 || held === 0x60 || held === 0x5c) {
+					this.#spoilt = true;
+					this.#at = comment;
+					
+					return -1;
+				}
+			}
+		}
+		this.#at = end;
+		this.#over = this.#cut;
+		
+		return -1;
+	}
+	
+	/** whether a byte is one a name is written with: a letter or `_`, past its first a digit too */
+	static #nameByte(byte, later) {
+		return (byte >= 0x61 && byte <= 0x7a) || (byte >= 0x41 && byte <= 0x5a) || byte === 0x5f || (later && byte >= 0x30 && byte <= 0x39);
+	}
+}
+
+/**
  * A request the kernel let pass and armed (Kernel's arm()): the marks its values carried and the watching rules it
  * matched, and what the host then saw the app do with it. A witness only watches: nothing here changes a statement,
  * a fetch or an answer. The values are kept to compare with, never reported (extra()). Values, statements and
@@ -14615,6 +15390,12 @@ export class Armed {
 	 * written, so the pass costs no more for a body made of references
 	 */
 	static REFERENCES_MAX = 1024;
+	/**
+	 * The bytes one request's pass reads as GraphQL, over all its values: a value that no longer fits in them keeps
+	 * the marks it is written with, so the pass costs no more for a request made of documents. A JSON body that is
+	 * looked at holds no more (BODY_MAX)
+	 */
+	static DOCUMENT_BYTES = 4096;
 	/** a numeric character reference to an ASCII character, decimal or hexadecimal; one to any other character is none */
 	static NUMERIC_REFERENCE = /&#(?:[xX]0*([0-7]?[0-9a-fA-F])(?![0-9a-fA-F])|0*(1[01][0-9]|12[0-7]|[0-9]{1,2})(?![0-9]));?/;
 	/** every character the patterns of markup can match: a text that gained none of them holds what it held */
@@ -14724,6 +15505,17 @@ export class Armed {
 	/** whether a mark of one of these kinds was carried */
 	#carries(...kinds) {
 		return this.#marks.some((mark) => mark.kinds.some((kind) => kinds.includes(kind)));
+	}
+	
+	/**
+	 * Whether what armed the request is a reason to hold it before the app runs it (Kernel's hold()): a watching rule
+	 * it matched, a mark of any kind but MARK_HOST, or a host it named that is inside the site's own network
+	 * (Kernel.inside()), whoever the caller is. Any other host it named arms the fetch witness and holds nothing: a
+	 * link to another site is what a referrer, a profile and a webhook's address carry — the PHP twin's holdable()
+	 */
+	holdable() {
+		return this.#rules.length > 0
+			|| this.#marks.some((mark) => mark.kinds.some((kind) => kind !== Armed.MARK_HOST) || Kernel.inside(mark.host) !== '');
 	}
 	
 	/** whether a witness can speak for this request at all: a host watches only what is wanted */

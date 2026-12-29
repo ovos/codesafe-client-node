@@ -3,6 +3,61 @@
 Each entry names the wire string the client sends with every report (`CLIENT`, `node-client/<date>.<n>`),
 which is how a codesafe instance shows what a service runs.
 
+## 1.0.5
+
+2026-12-29. Wire string `node-client/2026.12.28.1`. The client module and `shield.mjs` change;
+`shield-wordpress.mjs` is the file of 1.0.4, byte for byte. A host's code changes nowhere. Update the codesafe
+instance first, as for every version.
+
+- **A Shield report names the site.** A report of the Shield carried no host, so the client filled in the
+  machine's name and a site's `shield_*` rows read as the pod or the server. Every report of the kernel now
+  carries `host`: the request's Host header without its port and trailing dot, in lower case, and for a request
+  over HTTP/2 that carries none its `:authority`. All five kinds: `shield_observe`, `shield_block`,
+  `shield_rate`, `shield_landed`, `shield_hold`. A request that names no host, or one that reads neither as a
+  host's name nor as an IPv6 address in its brackets, still names the machine. The visitor writes this value:
+  the kernel judges, lists and counts nothing by it.
+- **A GraphQL document carries no mark for its own quotes and names.** A service with a GraphQL API reported
+  "shield would hold a request" for everyday requests: the quotes of a document's own strings beside field
+  names such as `from`, `order` or `update` made the `sql` mark, and an argument named `data` where a field's
+  arguments open (`save(data: $data)`) made the `markup` mark, as a `data:` link would. The kernel reads a
+  value by GraphQL's grammar before it gives it one of these two marks (`Graphql`): a well-formed document
+  whose strings are plain carries no `sql` mark, and a scheme's name standing as the first name of a field's or
+  a directive's arguments carries no `markup` mark. What a caller sends in `variables` is a value of its own,
+  read as ever, and a payload written into one of the document's strings keeps its mark. An honest document
+  costs 0.003 to 0.014 ms to read.
+- **A request that only names another site's address is not held.** A request that changes state and carries a
+  `host` mark (a website field, a referrer, a webhook's URL) was held, or reported as "shield would hold a
+  request" where the project's hold is off. The kernel now holds what it has a reason to hold
+  (`Armed`'s `holdable()`): a watching rule the request matched, a mark of any kind but `host`, or a `host`
+  mark whose address is inside the site's own network (the machine itself, a private address, a cloud's
+  metadata address, a name only an inside network answers), whoever the caller is. A request that only names
+  another site's address stays armed for the fetch witness: nothing is reported for it and nothing is asked.
+- **A rule for a JSON body's values reads a GraphQL document's strings.** The target `json-values`, which
+  codesafe's payload guards for a JSON body read, gives a rule every string and number of the body and, behind
+  them, the strings written inside the request's GraphQL documents: the body's own `query`, the `query` of each
+  member one level down (a batch), and the request's own `query` parameter. Each string is read as a GraphQL
+  server hands it to the application: its escapes decoded, a block string without the indent its lines share.
+  So a payload written into the document itself, and not sent in `variables`, no longer passes those guards:
+  it is counted where the guard observes and refused where it blocks. **What may be refused wrongly:** a
+  document whose own string quotes `../.env`, `${jndi:` or `UNION SELECT NULL,NULL`, from a caller the guards
+  judge. Not read: a multipart `operations` field, a body sent as `application/graphql`, the `variables`
+  parameter of a GET, a document two levels down. A request's documents are read 32,768 bytes far.
+- **A host that tells who is signed in only at its routes says so.** A host built with `later: true` whose
+  first look is given no `authed` names `caller-later` behind `caller` in its pull, so codesafe's Shield page
+  can say that the site tells who is signed in at a request's second look alone. An instance from before this
+  word drops it.
+- **The login that succeeds after a wave of failures is still reported.** Every kind an application reports
+  itself counted against one budget of 60 a minute (`maxSecurityPerMinute`), so the failed logins of a
+  credential-stuffing wave could spend the report of the login that succeeds after them: the one that says an
+  account may have been taken. `auth_success` now counts against a cap of its own, 20 a rolling minute and
+  process (`maxAuthSuccessPerMinute`, an option of `init()`). A service that reports more than 20 such logins
+  a minute in one process sets the option higher: up to this version they shared the 60. One that lowered
+  `maxSecurityPerMinute` to bound its reports sends up to 20 of these beside it and sets both.
+
+The declarations follow: `maxAuthSuccessPerMinute` among `init()`'s options, the class `Graphql`,
+`Kernel.KIND_CALLER_LATER` and the second parameter of `callerTold()`, `Armed`'s `holdable()`, and `Facts`'
+`reportedHost()` with `HOST_NAME` and `HOST_NAME_MAX`.
+
 ## 1.0.4
 
 2026-12-26. Wire string `node-client/2026.12.26.3`. The client module alone changes; `shield.mjs` and
