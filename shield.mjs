@@ -83,7 +83,8 @@
  * `caller-unknown` (Kernel.callerTold()): whether it tells who is signed in;
  * a kernel whose host cannot is served the threat section to observe. One
  * built with `later` and no `authed` adds `caller-later`: it tells at a
- * request's second look alone.
+ * request's second look alone, and with `credential` it says at the first
+ * which requests carry nothing a caller could be signed in by.
  *
  * Virtual patches, as in PHP (kind `vpatch`): `{who, conditions: [{target,
  * decode, test, value, ci}]}`, every condition holding over the request as
@@ -119,7 +120,8 @@
  * rule — a listed address not signed in and not on its way to sign in (the
  * script it runs ends in a `pass` path — and so does the script the server
  * says it runs, where Facts were given one, for a `pass` naming a `.php` —
- * or its whole path, as mapped and as sent, is a `pass_exact` one, no
+ * or its whole path, as mapped and as sent, is a `pass_exact` one or lies
+ * below a `pass_exact` folder, written `/folder/*` (Kernel's covers()), no
  * PATH_INFO follows the script, no raw `#` stands in the path, and no
  * platform module routes it to a
  * handler of its own) is blocked under enforce when the mode blocks, else
@@ -1907,12 +1909,18 @@ export class Facts {
 		return this.#answer(`can:${capability}`, this.#can, capability);
 	}
 	
-	/** a host's answer, asked once per request and question: only a boolean is one — a Promise, a throw none */
+	/**
+	 * A host's answer, asked once per request and question: only a boolean is one — a Promise, a throw none. A
+	 * promise's rejection is taken: one nobody takes would end the process
+	 */
 	#answer(question, host, ...args) {
 		if (this.#answers.has(question) === false) {
 			let answer = null;
 			try {
 				answer = host === null ? null : host(...args);
+				if (typeof answer?.then === 'function') {
+					Promise.resolve(answer).catch(() => {});
+				}
 			} catch {
 				answer = null;
 			}
@@ -5438,8 +5446,9 @@ export class Ruleset {
 	/**
 	 * The door's threat section, checked as PHP checks it: a mode off the
 	 * list, at most PASSES_MAX pass paths (`/…`, under PASS_MAX bytes) of
-	 * each kind — `pass` (a path ending) and `pass_exact` (a whole path),
-	 * the second kept only when one is left — at most THREATS_MAX addresses
+	 * each kind — `pass` (a path ending) and `pass_exact` (a whole path, or
+	 * `/folder/*` for every path below a folder), the second kept only when
+	 * one is left — at most THREATS_MAX addresses
 	 * in canonical form as a lookup object; null when there is none
 	 */
 	static threats(section) {
@@ -8090,7 +8099,8 @@ static DOOR = '/api/v1/shield';
 	 * the latest, and only a signed refusal of this very question refuses (Hold.verdictOf()); anything else lets the
 	 * request run, and after a question without a valid answer the process asks nothing for Hold.OFF seconds.
 	 * `hold_minute` requests a minute a process are reported or asked about, one question waits at a time; past
-	 * either the request runs and nothing is said. Never throws, never rejects
+	 * either the request runs and nothing is said. A request held at a second look takes the place it took at the
+	 * first. Never throws, never rejects
 	 */
 	hold(armed, facts, consent, now = Math.floor(Date.now() / 1000), refuses = true) {
 		try {
@@ -8114,8 +8124,12 @@ static DOOR = '/api/v1/shield';
 				fault = String(error?.message);
 			}
 			const counted = `${asks && own === null ? 'hold:unasked:' : 'hold:'}${Math.floor(now / 60)}`;
-			if (this.storeTier.within(counted, limits.hold_minute, 60, now) === false) {
-				return null;
+			// counted once: a second look that holds the request for what its body adds takes no other request's place
+			if (armed.placed(counted) === false) {
+				if (this.storeTier.within(counted, limits.hold_minute, 60, now) === false) {
+					return null;
+				}
+				armed.placed(counted, true);
 			}
 			// said within the minute's count: a pattern that fails on every request fills no log
 			if (fault !== null) {
@@ -10341,8 +10355,27 @@ static DOOR = '/api/v1/shield';
 	}
 	
 	/**
+	 * Whether a project's own sign-in entry covers a path as sent, both as bytes: the entry is the path, or it is
+	 * written `/folder/*` and the path lies below that folder in every reading a router or a Windows host has of it
+	 * (Facts.routedPaths(): a `\` a slash there, a segment's trailing dots and blanks gone) and holds no `%` once
+	 * decoded, which a server that decodes again would read anew. The folder itself is not below it, with its slash
+	 * or without; `/*` names no folder and is read as a path — the PHP twin's covers()
+	 */
+	static covers(entry, sent) {
+		// `/a/*` at least: a folder with a name
+		if (entry.length < 4 || entry.endsWith('/*') === false) {
+			return entry === sent;
+		}
+		const folder = entry.slice(0, -1);
+		
+		// the folder itself is read without its slash too, which lies outside it
+		return sent.includes('%') === false && Facts.routedPaths(sent).every((path) => path.startsWith(folder));
+	}
+	
+	/**
 	 * Whether a request is on its way to sign in, which a listed address may still reach: the script it runs ends in a
-	 * `pass` path, or its whole path is a `pass_exact` one, as the server maps it (path()) and as sent — an app's router
+	 * `pass` path, or a `pass_exact` entry covers its whole path (covers()), as the server maps it (path()) and as
+	 * sent — an app's router
 	 * reads the URI as sent, so //login and /a/../login reach another route — never with PATH_INFO behind the script, a raw `#` in
 	 * the path, or a platform module routing it to a handler of its own (its optional routesElsewhere()); and for a `pass`
 	 * naming a `.php`, the script the server says runs (Facts' serverScript()), where it says one, ends in it too. The
@@ -10366,7 +10399,7 @@ static DOOR = '/api/v1/shield';
 			.some((pass) => path.endsWith(pass) && (ran === '' || /\.php$/i.test(pass) === false || ran.endsWith(pass)))
 			// a project's own sign-in route, the whole path: an app's router runs another action for /a/b/login or /login/x;
 			// each entry is text, the path bytes, so it is read as its UTF-8 bytes as a condition's value is
-			|| (sent === whole && (threats.pass_exact ?? []).some((one) => toBytes(one) === sent));
+			|| (sent === whole && (threats.pass_exact ?? []).some((one) => Kernel.covers(toBytes(one), sent)));
 		
 		// a module written before the member says it by its frame targets
 		return passed && facts.platforms.some((platform) => (typeof platform.routesElsewhere === 'function' ? platform.routesElsewhere(facts) === true
@@ -13733,11 +13766,18 @@ function deferred(report, held, res, traceId, fetch = {}) {
 
 /**
  * A host's answer to one question about a request, read once: a throw is no answer, `fallback`, and costs the request
- * none of its other reads (the adapters' own reads, each judged on what the others read)
+ * none of its other reads (the adapters' own reads, each judged on what the others read). Nor is a promise an answer:
+ * a look does not wait, and a rejection nobody takes would end the process, so it is taken here
  */
 const asked = (read, fallback) => {
 	try {
-		return read();
+		const answer = read();
+		if (typeof answer?.then !== 'function') {
+			return answer;
+		}
+		Promise.resolve(answer).catch(() => {});
+		
+		return fallback;
 	} catch {
 		return fallback;
 	}
@@ -14159,7 +14199,7 @@ function watched(kernel, seen, verdict, told, res, run, refuse, fail = null, slo
 		}
 		if (slot !== null) {
 			slot.armed = watching;
-			// one question a request: the second look asks none where this one did
+			// held here: the second look holds it again only for what it reads beyond this one (shieldAgain())
 			slot.held = watching !== null;
 			
 			return serving.run(slot, run);
@@ -14182,16 +14222,21 @@ function watched(kernel, seen, verdict, told, res, run, refuse, fail = null, slo
  * The caller as Facts take one: what the app told a second look (`told`: authed, user and session as values, can and
  * nonce as the kernel asks them) where it said so, else the adapter's own options (`own`, each a function of the
  * host's request). For an adapter that judges a request twice (`later`) also whether either says who is signed in: a
- * first look without `authed` holds what depends on the caller for the second
+ * first look without `authed` holds what depends on the caller for the second, unless the host says that the request
+ * carries nothing a caller could be signed in by (`credential` answering false): such a request has no signed-in
+ * caller, and each look that is told no caller judges it as a visitor's
  */
 const toldCaller = (host, own, told, later) => {
 	const says = typeof told?.authed === 'boolean';
+	const tells = says || typeof own.authed === 'function';
+	// only false says it: no answer, any other value and a throw leave the caller unknown
+	const bare = later && tells === false && typeof own.credential === 'function' && asked(() => own.credential(host), null) === false;
 	
 	return {
 		can: typeof told?.can === 'function' ? told.can : (own.can ? (capability) => own.can(host, capability) : null),
 		nonce: typeof told?.nonce === 'function' ? told.nonce : (own.nonce ? (action, value) => own.nonce(host, action, value) : null),
 		authed: says ? told.authed : (own.authed ? asked(() => own.authed(host), false) === true : false),
-		...(later ? {callerKnown: says || typeof own.authed === 'function'} : {}),
+		...(later ? {callerKnown: tells || bare} : {}),
 		// whether the session cookie signed the caller in, not a token: only such a caller confirms a step back (Kernel's stepBack()); no
 		// browser session is named (who), so a request handed here keeps no offer
 		session: typeof told?.session === 'boolean' ? told.session : (own.session ? asked(() => own.session(host), null) === true : null),
@@ -14322,7 +14367,8 @@ function lookKept(kernel, req, res, seen, first, build, refuse, traceparent) {
  * the people who run the app), and `can` and `nonce` as the kernel asks them
  * ((capability) => boolean|null, (action, value) => boolean|null). The request is read again as the app has it now,
  * judged again (Kernel's rejudge(): a rate rule counts it once), settled, and armed for the witnesses where the
- * kernel arms it; a request held for a question waits for its answer.
+ * kernel arms it; a request held for a question waits for its answer. One the first look held already is held
+ * again only where this look armed it with a mark or a rule the first had not read.
  *
  * Without `run`: true where the request was refused — the answer is written, 403 or 429, and the app ends the
  * request — else false; a promise of either where a question was put. With `run`, the rest of the chain: what it
@@ -14383,19 +14429,23 @@ export function shieldAgain(host, told = {}, run = null) {
 	let asking = null;
 	try {
 		const armed = typeof kernel.arm === 'function' && typeof res?.once === 'function' ? kernel.arm(facts, seen.consent, verdict) : null;
+		// whether this look armed the request with a mark or a rule the first had not read
+		let grown = false;
 		if (slot.armed === null && armed !== null) {
 			witnessed(kernel, armed, facts, res);
 			slot.armed = armed;
 		} else if (slot.armed !== null && armed !== null) {
 			// armed at the first look, which knew the caller: what the body carries joins it
-			slot.armed.join(armed);
+			grown = slot.armed.join(armed) === true;
 			hearing(slot.armed, res);
 		} else if (slot.armed !== null) {
 			// told now that a caller the site trusts sent it: signed in, and no member
 			slot.armed.disarm();
 			slot.armed = null;
 		}
-		if (slot.armed !== null && slot.held === false && typeof kernel.hold === 'function') {
+		// held once where the first look read all of it; again for what the body adds, or a harmless mark in the URL
+		// would take the one question and leave the body unasked
+		if (slot.armed !== null && (slot.held === false || grown) && typeof kernel.hold === 'function') {
 			slot.held = true;
 			asking = kernel.hold(slot.armed, facts, seen.consent);
 		}
@@ -14448,12 +14498,19 @@ export function expressShieldLater(options = {}) {
  * default, `sensitive: false`), so a vpatch's `path` conditions read it without case whatever their `ci`. With
  * `later` the request is judged twice: here as it came — what needs no caller is refused, what depends on one is
  * held where no `authed` is given — and again where the app calls shieldAgain() or mounts koaShieldLater(), which
- * settles it; a request no second look comes for is settled by this one once its answer is done. `roles` names the
- * roles that carry an administrator's rights in this app, and `staff`, a function of ctx, says whether the signed-in
- * user is one of the people who run it (Facts' roles and staff): with `staff` the pull names it (Kernel's staffTold())
+ * settles it; a request no second look comes for is settled by this one once its answer is done. `credential`, a
+ * function of ctx read only with `later` and without `authed`, says whether the request carries anything a caller
+ * could be signed in by — a session cookie, an Authorization header, a token in the query — before the app has
+ * checked it: a request it answers false for has no signed-in caller, so this look judges it as a visitor's and
+ * refuses what a visitor is refused, a listed address included, though no second look comes (a route that answers
+ * 401 asks for none); any other answer, and a throw, leave the caller to the second look. It must answer true for
+ * every way a caller of this app can be signed in: a request it wrongly calls bare is refused where a visitor's is.
+ * `roles` names the roles that carry an administrator's rights in this app, and `staff`, a function of ctx, says
+ * whether the signed-in user is one of the people who run it (Facts' roles and staff): with `staff` the pull names it
+ * (Kernel's staffTold())
  */
 export function koaShield(kernel, {consent, authed = null, session = null, user = null, ip = null, can = null, nonce = null, options = {},
-	caseless = true, folder = '', later = false, roles = null, staff = null} = {}) {
+	caseless = true, folder = '', later = false, roles = null, staff = null, credential = null} = {}) {
 	// the pull says whether this host tells who is signed in: without `authed` codesafe serves the threat addresses to count only;
 	// a host that judges a request twice tells it at the second look
 	const tells = later === true || typeof authed === 'function';
@@ -14505,7 +14562,7 @@ export function koaShield(kernel, {consent, authed = null, session = null, user 
 				ua: asked(() => ctx.get?.('user-agent') ?? '', ''),
 				// a host's own reading that throws or names no address: the socket's address
 				ip: ip ? addressOr(() => ip(ctx), socket) : socket,
-				...toldCaller(ctx, {authed, session, user, can, nonce, staff}, told, later === true),
+				...toldCaller(ctx, {authed, session, user, can, nonce, staff, credential}, told, later === true),
 				roles: named,
 				// the raw body: koa-body keeps it under this symbol with includeUnparsed
 				body: input?.form ? formBody(contentType, input.form, kept) : Facts.bodyReader(contentType, parsed, kept),
@@ -14557,10 +14614,10 @@ export function koaShield(kernel, {consent, authed = null, session = null, user 
  * node:http) the query is the URI's own, read as the kernel reads the URI (Facts.rawQuery() of its origin form), so an
  * absolute-form target is read as any other. `caseless` as koaShield's: Express's default routing (`caseSensitive`
  * off). A request's reports wait for `res` to finish, as koaShield's wait for ctx.res. `later` as koaShield's, the
- * second look by shieldAgain() or expressShieldLater()
+ * second look by shieldAgain() or expressShieldLater(), and `credential` as koaShield's, a function of req
  */
 export function expressShield(kernel, {consent, authed = null, session = null, user = null, ip = null, can = null, nonce = null, options = {},
-	caseless = true, folder = '', later = false, roles = null, staff = null} = {}) {
+	caseless = true, folder = '', later = false, roles = null, staff = null, credential = null} = {}) {
 	// the pull says whether this host tells who is signed in: without `authed` codesafe serves the threat addresses to count only;
 	// a host that judges a request twice tells it at the second look
 	const tells = later === true || typeof authed === 'function';
@@ -14612,7 +14669,7 @@ export function expressShield(kernel, {consent, authed = null, session = null, u
 				ua: req.headers?.['user-agent'] ?? '',
 				// a host's own reading that throws or names no address: the socket's address
 				ip: ip ? addressOr(() => ip(req), socket) : socket,
-				...toldCaller(req, {authed, session, user, can, nonce, staff}, told, later === true),
+				...toldCaller(req, {authed, session, user, can, nonce, staff, credential}, told, later === true),
 				roles: named,
 				body: input?.form ? formBody(contentType, input.form, kept) : Facts.bodyReader(contentType, parsed, kept),
 				// the body as sent, which a module parses as its app does (WordPress's XML-RPC server)
@@ -15479,6 +15536,8 @@ export class Armed {
 	#stirred = false;
 	/** whether the answer went out (later()) */
 	#after = false;
+	/** the minute's count a hold of this request took its place in (placed()) */
+	#placed = '';
 	
 	/**
 	 * `marks` as Kernel.marksOf() gives them, `rules` the watching rules the request matched, `started` when it began, in
@@ -15548,9 +15607,10 @@ export class Armed {
 	
 	/**
 	 * What a second reading of the same request armed, taken in: the marks of the parameters this one holds none of,
-	 * and the rules, each within its cap
+	 * and the rules, each within its cap. Whether it took one in
 	 */
 	join(other) {
+		const before = this.#marks.length + this.#rules.length;
 		// who sent it is what the later reading knows
 		this.#member = other.#member;
 		for (const mark of other.#marks) {
@@ -15563,6 +15623,8 @@ export class Armed {
 				this.#rules.push(rule);
 			}
 		}
+		
+		return this.#marks.length + this.#rules.length > before;
 	}
 	
 	/** one more word for a witness, each once, SIGNS_MAX at most */
@@ -15797,6 +15859,18 @@ export class Armed {
 	/** a wait that was not the site's own work (Kernel's hold()), taken off the time the request took */
 	waited(ms) {
 		this.#started += Math.max(0, ms);
+	}
+	
+	/**
+	 * Whether a hold of this request took its place in a minute's count (Kernel's hold()), told once the place is
+	 * taken: a request held at both looks is one of the minute's requests, not two
+	 */
+	placed(counted, taken = false) {
+		if (taken) {
+			this.#placed = counted;
+		}
+		
+		return this.#placed === counted;
 	}
 	
 	/**

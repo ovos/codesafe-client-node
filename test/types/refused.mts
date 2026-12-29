@@ -17,6 +17,10 @@ codesafe.init({url: 'https://codesafe.example', key: 'key', rollup: true});
 codesafe.init({entry: 'cron'});
 // @ts-expect-error a feature it does not know
 codesafe.init({features: {shield: true}});
+// @ts-expect-error a deployable has one name
+codesafe.init({service: ['api', 'upload']});
+// @ts-expect-error the limit is a number of ms, or false for no watch
+codesafe.init({stallMs: true});
 // @ts-expect-error a request counts under a route, or under null for none
 codesafe.observeRequest({status: 200, method: 'GET'});
 // @ts-expect-error an address is read off a request

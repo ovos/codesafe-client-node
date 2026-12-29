@@ -271,6 +271,12 @@ export interface ShieldOptions extends CallerOptions {
 	later?: boolean;
 	/** the roles that carry an administrator's rights in the app, 16 at most */
 	roles?: readonly string[] | null;
+	/**
+	 * Whether the request carries anything the app could sign its caller in by: its session cookie, an
+	 * Authorization header, a token in the query. A request it answers `false` for is judged at the first
+	 * look as a visitor's. Only `false` says so, and it is read only with `later: true` and without `authed`.
+	 */
+	credential?: ((host: any) => boolean | null | undefined) | null;
 }
 
 /** A Koa middleware. The context is typed `any`, so any version of Koa mounts it. */

@@ -35,6 +35,11 @@
  * sourceContext (true — attach ±5 lines of source around the top stack
  * frame of every error in the chain, same contract as the PHP sender;
  * codesafe renders it in the detail panel and feeds it to AI explain),
+ * sourceMaps (as sourceContext unless set — read the source map a build
+ * wrote beside a compiled file, `x.js.map`, and report every frame it knows
+ * at its source's file, line and column; the file a frame ran as travels as
+ * `compiledFile`, and the lines around the throw site are the source's. No
+ * map is fetched and none is looked for anywhere else; see sourceStack()),
  * handleUncaught / handleRejections (true — register the process-level
  * handlers below; set false when the host already has a crash reporter
  * whose exit would race this one), maxPerMinute (60 — rolling-window cap
@@ -100,6 +105,9 @@
  * the working directory that names a package; `inventoryFile` names one
  * instead. Without any, the report carries the Node version alone, so
  * codesafe can still judge the runtime; without a package.json nothing is sent.
+ * `service` names this deployable where the project's application is several
+ * (an API beside an upload service): it rides with the list, so codesafe
+ * keeps each one's list and no report replaces another's (serviceName()).
  *
  * reportRefusal(kind, message, extra, priority) reports a refusal or audit
  * line the app produced DELIBERATELY as a kind=security event: failed logins,
@@ -157,7 +165,7 @@
  */
 import {createHash} from 'node:crypto';
 import {hostname} from 'node:os';
-import {existsSync, readFileSync, statSync} from 'node:fs';
+import {existsSync} from 'node:fs';
 import {readFile, stat} from 'node:fs/promises';
 import {basename, dirname, isAbsolute, join, posix, relative, resolve, sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -252,6 +260,10 @@ const DEFAULTS = {
 	// node runs beside its sources, so unlike the browser client it can
 	// read the failing lines directly (the PHP sender does the same)
 	sourceContext: true,
+	// the source map beside a compiled file (`x.js.map`) names each frame's
+	// source position. null follows sourceContext: a host that keeps this
+	// client from opening its files keeps it from opening their maps
+	sourceMaps: null,
 	// process-level handlers; disable when the host already has a crash
 	// reporter — two handlers race, and the first exit truncates the
 	// other's report
@@ -287,6 +299,10 @@ const DEFAULTS = {
 	// beside the nearest package.json (npm, pnpm or bun, by its file name)
 	inventory: true,
 	inventoryFile: '',
+	// this deployable's name where the project's application is several (an API
+	// beside an upload service): sent with the package list, so codesafe keeps
+	// each one's list and no report replaces another's (serviceName())
+	service: '',
 	// switches only the app knows, for the hello: {not_found, security,
 	// shield_detect, shield_enforce, …: boolean} — a name left out is not said
 	features: null,
@@ -310,6 +326,10 @@ const DEFAULTS = {
 	// and the first hop that is not one of them is the visitor — the rule of
 	// php-library's Ovos\Client::getIp (see clientAddress())
 	trustedProxies: [],
+	// from how many ms an event loop that stood still is reported, with the
+	// requests that were open then (requestOpened(), stallCheck()); 500 at
+	// least, 0 or false for no watch
+	stallMs: 2000,
 };
 
 /**
@@ -378,7 +398,7 @@ export async function announceRelease(release = '', options = {}) {
  * moved with every change that matters to codesafe, so PROJECTS shows which
  * copy a service runs (ovos-play vendors it)
  */
-export const CLIENT = 'node-client/2026.12.28.1';
+export const CLIENT = 'node-client/2026.12.29.3';
 
 /** the hello's rhythm: shortly after init, then daily; a refused one an hour later */
 const HELLO_FIRST_MS = 10000;
@@ -463,6 +483,8 @@ const INVENTORY_RETRY_MS = 3600000;
 /** the contract's caps: items per report, body bytes, and the lock file read */
 const INVENTORY_MAX_ITEMS = 1000;
 const INVENTORY_MAX_BYTES = 256 * 1024;
+/** the room a service's name takes in a body, which the post adds: ,"service":"" and 32 bytes */
+const INVENTORY_SERVICE_BYTES = 45;
 const INVENTORY_MAX_FILE = 32 * 1024 * 1024;
 /** what the hand-written readers accept of a lock file: lines, and nesting of a pnpm lock */
 const INVENTORY_MAX_LINES = 1000000;
@@ -1012,8 +1034,8 @@ function inventoryBuild(found, nodeVersion) {
 		items.push(item);
 	}
 	
-	// keep items while the encoded body fits: the empty shell, each item, the commas between
-	let bytes = Buffer.byteLength(JSON.stringify({platform: 'npm', node: nodeVersion, items: []})) - 1;
+	// keep items while the encoded body fits: the empty shell, a service's name, each item, the commas between
+	let bytes = Buffer.byteLength(JSON.stringify({platform: 'npm', node: nodeVersion, items: []})) - 1 + INVENTORY_SERVICE_BYTES;
 	const kept = [];
 	for (const item of items.slice(0, INVENTORY_MAX_ITEMS)) {
 		bytes += Buffer.byteLength(JSON.stringify(item)) + (kept.length > 0 ? 1 : 0);
@@ -1234,17 +1256,27 @@ export function inventoryDelay(status) {
 	return [202, 403, 404, 405, 413].includes(status) ? INVENTORY_DAY_MS : INVENTORY_RETRY_MS;
 }
 
+/**
+ * init's `service` as codesafe takes it: lower-case letters, digits, - and _,
+ * 32 at most, anything else in it a dash; '' when none is named
+ */
+export function serviceName(value = config?.service) {
+	return typeof value === 'string' ? value.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').slice(0, 32) : '';
+}
+
 /** posts a report; the status codesafe answered, 0 when it is out of reach */
 async function inventoryPost(report) {
 	if (!config) {
 		return 0;
 	}
 	const {url, key, timeoutMs} = config;
+	const service = serviceName();
 	try {
 		const response = await fetch(url + '/api/v1/ingest/inventory', {
 			method: 'POST',
 			headers: {'Content-Type': 'application/json', 'X-Codesafe-Key': key},
-			body: JSON.stringify(report.payload),
+			// a deployable that names itself says so with its list
+			body: JSON.stringify(service === '' ? report.payload : {...report.payload, service}),
 			// a 3xx is answered as itself: the key and the body never follow it
 			redirect: 'manual',
 			signal: AbortSignal.timeout(Math.max(timeoutMs, 2000)),
@@ -1421,7 +1453,7 @@ export async function captureException(error, extra = {}, priority = 3) {
 /** captureException() at the priority given, whatever the error is */
 async function reportException(error, extra, priority) {
 	// the budget BEFORE the work: past it, a storm of throws must not pay a
-	// statSync + readFileSync per frame for a report that is dropped anyway
+	// file read per frame for a report that is dropped anyway
 	if (!config || priority > config.logLevel || !allowSend()) {
 		return;
 	}
@@ -1431,12 +1463,13 @@ async function reportException(error, extra, priority) {
 	const request = error?.__ovosCodesafeRequest ?? error?.__ovosConsoleRequest;
 	
 	const events = [];
+	// what each event's files are asked behind the first await (located())
+	const sites = [];
 	// the error and its cause chain, at most ten deep; the first is the thrown one
 	let current = error;
 	let previous = false;
 	while (current instanceof Error && events.length < 10) {
 		const frame = throwSite(current);
-		const code = config.sourceContext ? codeContext(frame) : null;
 		// a rejected fetch has no useful stack — the failing endpoint is
 		// the grouping key, one issue per endpoint instead of one bucket
 		const endpoint = previous === false && request ? urlPath(request.url) : null;
@@ -1447,8 +1480,8 @@ async function reportException(error, extra, priority) {
 			line: endpoint === null ? frame?.line ?? 0 : 0,
 			backtrace: current.stack ?? '',
 			previous,
-			...(code ? {code} : {}),
 		});
+		sites.push({stack: current.stack, header: stackHeader(current), frame, named: endpoint === null});
 		previous = true;
 		current = current.cause;
 	}
@@ -1457,8 +1490,7 @@ async function reportException(error, extra, priority) {
 		extra = {...extra, request};
 	}
 	
-	// not rate-limited again: allowSend() was asked above
-	await send({
+	const payload = {
 		v: 1,
 		runtime: 'node',
 		entry: entryOf(extra),
@@ -1469,7 +1501,22 @@ async function reportException(error, extra, priority) {
 		message: error instanceof Error ? error.message : String(error),
 		events,
 		context: buildContext(extra),
-	}, false);
+	};
+	
+	// Everything the caller's turn has to say is read above. What the files on
+	// disk add is read without blocking it, inside the promise flush() waits
+	// for, and for MAP_WAIT_MS at most: a slow disk costs a report its source
+	// positions and lines, never the report nor a crash's exit
+	await track((async () => {
+		try {
+			const found = await within(located(sites), MAP_WAIT_MS);
+			events.forEach((event, index) => Object.assign(event, found?.[index]));
+		} catch {
+			// the report goes as it was read
+		}
+		// not rate-limited again: allowSend() was asked above
+		await deliver([payload], false);
+	})());
 }
 
 export async function captureMessage(message, priority = 5, extra = {}) {
@@ -1737,10 +1784,12 @@ const onceAnswered = (res, report) => {
  * is asked of ctx once the answer is done, so the session or token
  * middleware may come after it, and gives the signed-in account's id or
  * nothing. A caller who left before the app answered is reported as one who
- * waits, a 403 the app throws included
+ * waits, a 403 the app throws included. It notes the request as open as well,
+ * for the watch on the event loop (requestOpened())
  */
 export function koaRefusals({user = null} = {}) {
 	return async (ctx, next) => {
+		requestOpened(ctx.req, ctx.res, () => ctx.request?.body);
 		// as it came: a mounted app reads a shorter path while it runs
 		const url = ctx.originalUrl ?? ctx.url;
 		const res = ctx.res;
@@ -1771,10 +1820,265 @@ export function koaRefusals({user = null} = {}) {
 /** the same for Express and connect, as (req, res, next): `user` is asked of req */
 export function expressRefusals({user = null} = {}) {
 	return (req, res, next) => {
+		requestOpened(req, res);
 		const url = req.originalUrl ?? req.url;
 		onceAnswered(res, (answer) => reportRefused(req, answer, refusedUser(user, req), {url}));
 		next?.();
 	};
+}
+
+/** how often the watch looks at the clock, and the least a host may set as its limit */
+const STALL_TICK_MS = 500;
+const STALL_MIN_MS = 500;
+/** one report of a standstill a minute at most */
+const STALL_AGAIN_MS = 60000;
+/** how long after a standstill the requests that had queued up behind it are counted */
+const STALL_SETTLE_MS = 100;
+/** the open requests a report lists, and the most the client keeps note of */
+const STALL_LISTED = 20;
+const OPEN_MAX = 10000;
+/** the answered requests kept until the watch's next look, the newest, and what a line of one ends with */
+const STALL_DONE_KEPT = 50;
+const STALL_ANSWERED = ', answered as the loop moved again';
+/** a GraphQL name, and the first operation a document names: with what follows the name, so a cut one is none */
+const OPERATION_NAME = /^[_A-Za-z][_0-9A-Za-z]{0,63}$/;
+const OPERATION_IN_QUERY = /^(?:\s|,|#[^\n]*\n)*(?:query|mutation|subscription)\s+([_A-Za-z][_0-9A-Za-z]*)[^_0-9A-Za-z]/;
+/** how much of a document is read for it */
+const OPERATION_READ = 2048;
+
+let openRequests = new Map(); // request -> {at, method, url, response, body}
+let doneRequests = []; // the same entries, each with `done`: answered since the watch's last look
+let openedCount = 0;
+let stallTimer = null;
+let stallDue = 0;
+let stallTold = null;
+let stallSettling = false;
+
+/** from how many ms a standstill is reported (init's `stallMs`); 0 when the watch is off */
+function stallLimit() {
+	if (!config) {
+		return 0;
+	}
+	const limit = Number(config.stallMs ?? DEFAULTS.stallMs);
+	
+	return Number.isFinite(limit) && limit > 0 ? Math.max(STALL_MIN_MS, limit) : 0;
+}
+
+/**
+ * Notes a request as open until its answer is done, for the report of an event
+ * loop that stood still (stallCheck()): when it arrived, its method and its
+ * address as it came. `body` gives the parsed body when it is asked, for a
+ * GraphQL operation's name. koaRefusals() and expressRefusals() call it, and
+ * koaRequests() and expressRequests() for a host that mounts neither. A
+ * response that tells no end is not noted: its request would never leave.
+ * An answered request is kept until the watch's next look, which alone can
+ * tell whether the loop stood still while it was answered. Never throws
+ */
+export function requestOpened(request, response, body = () => request.body) {
+	try {
+		if (stallLimit() === 0 || !request || typeof request !== 'object' || typeof response?.once !== 'function'
+			|| openRequests.has(request) || openRequests.size >= OPEN_MAX) {
+			return;
+		}
+		const entry = {
+			at: performance.now(),
+			method: String(request.method ?? '').toUpperCase().slice(0, 16),
+			url: String(request.originalUrl ?? request.url ?? ''),
+			response,
+			body,
+		};
+		openRequests.set(request, entry);
+		openedCount++;
+		const done = () => {
+			// `finish` and `close` both come here: the first one counts
+			if (openRequests.delete(request) === false) {
+				return;
+			}
+			entry.done = performance.now();
+			doneRequests.push(entry);
+			if (doneRequests.length > STALL_DONE_KEPT) {
+				doneRequests.shift();
+			}
+		};
+		response.once('finish', done);
+		response.once('close', done);
+		watchStalls();
+	} catch {
+		// the watch is best-effort, never the host's problem
+	}
+}
+
+/**
+ * For a host that mounts no koaRefusals(): a Koa middleware that notes every
+ * request as open for the watch on the event loop (requestOpened()). Mount it
+ * before the app's own
+ */
+export function koaRequests() {
+	return (ctx, next) => {
+		requestOpened(ctx.req, ctx.res, () => ctx.request?.body);
+		
+		return next();
+	};
+}
+
+/** the same for Express and connect, as (req, res, next) */
+export function expressRequests() {
+	return (req, res, next) => {
+		requestOpened(req, res);
+		next?.();
+	};
+}
+
+/** starts the watch once: an interval that knows when it is due, and so how late it runs */
+function watchStalls() {
+	if (stallTimer !== null) {
+		return;
+	}
+	stallDue = performance.now() + STALL_TICK_MS;
+	stallTimer = setInterval(() => stallCheck(), STALL_TICK_MS);
+	// never holds a process open that is done
+	stallTimer.unref?.();
+}
+
+/**
+ * One look of the watch: how late it comes is how long the event loop stood
+ * still. From the limit on, and once a minute at most, the requests open at
+ * that moment are read; the report follows a moment later, when the requests
+ * that queued up behind the standstill have arrived and are counted. Before
+ * the first request is noted there is no watch and nothing to read; a watch
+ * that init() switched off stops here. `now` is on performance.now()'s clock.
+ * Never throws
+ */
+export function stallCheck(now = performance.now()) {
+	try {
+		if (stallTimer === null) {
+			return;
+		}
+		const limit = stallLimit();
+		if (limit === 0) {
+			clearInterval(stallTimer);
+			stallTimer = null;
+			openRequests.clear();
+			doneRequests = [];
+			
+			return;
+		}
+		const due = stallDue;
+		const late = now - due;
+		stallDue = now + STALL_TICK_MS;
+		// every look empties the list: what was answered before this look says nothing about the next
+		const answered = doneRequests;
+		doneRequests = [];
+		if (late < limit || stallSettling || (stallTold !== null && now - stallTold < STALL_AGAIN_MS)) {
+			return;
+		}
+		// the loop was busy from before this look was due: an answer done after that was done as it moved again
+		const open = stallOpen(now, answered.filter((entry) => entry.done > due));
+		const opened = openedCount;
+		stallSettling = true;
+		// not unref()ed: a process that ends right after a standstill still says so
+		setTimeout(() => {
+			stallSettling = false;
+			stallReport(late, open, openedCount - opened, now);
+		}, STALL_SETTLE_MS);
+	} catch {
+		// the watch is best-effort, never the host's problem
+	}
+}
+
+/**
+ * The requests that were open through the standstill and are no stream,
+ * counted, and STALL_LISTED of them as one line each. First the ones answered
+ * as the loop moved again (`answered`), each saying so: such a request was
+ * running when the loop stood still, or was answered right behind it. Then
+ * the ones still open, the newest first: a request that had just arrived is
+ * the likeliest to have been running when the loop stopped
+ */
+function stallOpen(now, answered) {
+	const listed = (entry) => rollupIsStream(entry.response.getHeader?.('content-type')) === false;
+	const then = answered.filter(listed).reverse();
+	const open = [...openRequests.values()].filter(listed).reverse();
+	const lines = [
+		...then.slice(0, STALL_LISTED).map((entry) => stallLine(entry, now) + STALL_ANSWERED),
+		...open.slice(0, STALL_LISTED).map((entry) => stallLine(entry, now)),
+	];
+	
+	return {count: then.length + open.length, answered: then.length, lines: lines.slice(0, STALL_LISTED)};
+}
+
+/** one open request: how long it had been open, its method, its path without the query, its GraphQL operation */
+function stallLine(entry, now) {
+	const seconds = ((now - entry.at) / 1000).toFixed(1);
+	const path = scrub(entry.url.split('?')[0], 200);
+	const operation = operationOf(entry);
+	
+	return `${seconds} s ${entry.method} ${path}` + (operation === '' ? '' : ' ' + operation);
+}
+
+/**
+ * The GraphQL operations a request names, three of a batch at most: each
+ * call's operationName, else the first operation its document names; where the
+ * body names none, the operationName in the address. Only a GraphQL name is
+ * taken, and nothing else of a body is read
+ */
+function operationOf(entry) {
+	const named = (name) => typeof name === 'string' && OPERATION_NAME.test(name);
+	let names = [];
+	try {
+		const body = entry.body();
+		const calls = Array.isArray(body) ? body.slice(0, 3) : [body];
+		names = calls.map((call) => named(call?.operationName)
+			? call.operationName
+			: OPERATION_IN_QUERY.exec(typeof call?.query === 'string' ? call.query.slice(0, OPERATION_READ) : '')?.[1]);
+	} catch {
+		// a body that cannot be read names nothing
+	}
+	names = names.filter(named);
+	if (names.length === 0) {
+		names = [operationInAddress(entry.url)].filter(named);
+	}
+	
+	return names.join(',');
+}
+
+/** the operationName of a GraphQL call sent in the address */
+function operationInAddress(url) {
+	try {
+		return new URL(url, 'http://localhost').searchParams.get('operationName');
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Reports one standstill as a warning, if somebody waited: a request was open
+ * through it, answered as the loop moved again or not yet, or one was taken
+ * up right after. The
+ * message has one shape, so codesafe keeps every standstill of a project in
+ * one issue
+ */
+function stallReport(late, open, arrived, now) {
+	try {
+		if (open.count === 0 && arrived === 0) {
+			return;
+		}
+		stallTold = now;
+		const extra = {
+			stalled_ms: Math.round(late),
+			open: open.count,
+			answered: open.answered,
+			arrived,
+			requests: open.lines,
+		};
+		if (open.count > open.lines.length) {
+			extra.more = open.count - open.lines.length;
+		}
+		const seconds = (late / 1000).toFixed(1);
+		const message = `the event loop stood still for ${seconds} s (open requests: ${open.count}, taken up right after: ${arrived})`;
+		captureMessage(message, 4, extra).catch(() => {});
+	} catch {
+		// the watch is best-effort, never the host's problem
+	}
 }
 
 /**
@@ -2884,24 +3188,12 @@ const CODE_MAX_FILE_BYTES = 2097152; // 2 MiB
 
 /**
  * Where an error was thrown — the first stack frame that points at a real
- * file (node: internals and eval frames are skipped). {file, line} or null;
+ * file (node: internals and eval frames are skipped). A frameOf() or null;
  * opens no file, must never throw.
  */
 function throwSite(error) {
 	try {
 		return topFrame(error.stack, stackHeader(error));
-	} catch {
-		return null;
-	}
-}
-
-/**
- * ±CODE_RADIUS lines of source around a throwSite().
- * {start, line, lines} or null; must never throw.
- */
-function codeContext(frame) {
-	try {
-		return frame ? readWindow(frame.file, frame.line) : null;
 	} catch {
 		return null;
 	}
@@ -2941,56 +3233,74 @@ const NETWORK_PATH = /^[\\/]{2}/;
  * one call it.
  */
 function topFrame(stack, header = '') {
-	let text = String(stack ?? '');
-	if (header !== '' && text.startsWith(header)) {
-		text = text.slice(header.length);
-	}
-	for (const line of text.split('\n').slice(0, 12)) {
-		if (/^\s+at\s/.test(line) === false) {
-			continue;
+	const text = String(stack ?? '');
+	for (const line of text.slice(headerLength(text, header)).split('\n').slice(0, 12)) {
+		const frame = frameOf(line);
+		if (frame !== null) {
+			return frame;
 		}
-		const match = /\((.+?):(\d+):(\d+)\)\s*$/.exec(line)
-			?? /at\s+(?:async\s+)?(.+?):(\d+):(\d+)\s*$/.exec(line);
-		if (!match) {
-			continue;
-		}
-		let file = match[1];
-		// not real source on disk: internals, eval, bundler pseudo-urls
-		if (/^(node:|data:|webpack)/.test(file) || file.includes('evalmachine') || file === '[eval]') {
-			continue;
-		}
-		if (file.startsWith('file://')) {
-			try {
-				file = fileURLToPath(file);
-			} catch {
-				continue;
-			}
-		}
-		// asked of the decoded path: a url's query could end in .js
-		if (isAbsolute(file) === false || NETWORK_PATH.test(file) || SOURCE_FILE.test(file) === false) {
-			continue;
-		}
-		return {file, line: Number(match[2])};
 	}
 	return null;
 }
 
-/** the capped line window; null when the file is missing, huge or short */
-function readWindow(file, line) {
+/** how much of a stack is its header; 0 when the stack does not open with it */
+function headerLength(stack, header) {
+	return header !== '' && stack.startsWith(header) ? header.length : 0;
+}
+
+/**
+ * One line of a stack as a frame: {file, line, column, text}, `text` the
+ * position as the line writes it. null for a line that is no frame in a
+ * file topFrame() lets this client name
+ */
+function frameOf(line) {
+	if (/^\s+at\s/.test(line) === false) {
+		return null;
+	}
+	const match = /\((.+?):(\d+):(\d+)\)\s*$/.exec(line)
+		?? /at\s+(?:async\s+)?(.+?):(\d+):(\d+)\s*$/.exec(line);
+	if (!match) {
+		return null;
+	}
+	let file = match[1];
+	// not real source on disk: internals, eval, bundler pseudo-urls
+	if (/^(node:|data:|webpack)/.test(file) || file.includes('evalmachine') || file === '[eval]') {
+		return null;
+	}
+	if (file.startsWith('file://')) {
+		try {
+			file = fileURLToPath(file);
+		} catch {
+			return null;
+		}
+	}
+	// asked of the decoded path: a url's query could end in .js
+	if (isAbsolute(file) === false || NETWORK_PATH.test(file) || SOURCE_FILE.test(file) === false) {
+		return null;
+	}
+	return {file, line: Number(match[2]), column: Number(match[3]), text: `${match[1]}:${match[2]}:${match[3]}`};
+}
+
+/** the capped line window of a file; null when it is missing, huge or short */
+async function readWindow(file, line) {
 	if (!(line >= 1)) {
 		return null;
 	}
-	let stat;
 	try {
-		stat = statSync(file);
+		const info = await stat(file);
+		if (!info.isFile() || info.size > CODE_MAX_FILE_BYTES) {
+			return null;
+		}
+		return windowOf(await readFile(file, 'utf8'), line);
 	} catch {
 		return null;
 	}
-	if (!stat.isFile() || stat.size > CODE_MAX_FILE_BYTES) {
-		return null;
-	}
-	const all = readFileSync(file, 'utf8').split(/\r?\n/);
-	if (line > all.length) {
+}
+
+/** ±CODE_RADIUS lines of a text around `line`, each capped; null when the text has no such line */
+function windowOf(text, line) {
+	const all = text.split(/\r?\n/);
+	if (!(line >= 1) || line > all.length) {
 		return null;
 	}
 	const start = Math.max(1, line - CODE_RADIUS);
@@ -3004,6 +3314,503 @@ function readWindow(file, line) {
 		lines.push(text);
 	}
 	return {start, line, lines};
+}
+
+// Source maps. A build that compiles TypeScript (tsc, swc, esbuild) can write
+// a map beside each file it emits, `x.js.map`, and V8 reports a frame where
+// the emitted file ran. The map says which source line that is, so a report
+// names `src/x.ts:439` and not `build/x.js:812`. Only that one file is read:
+// no `sourceMappingURL` comment is followed (it names a place to fetch), no
+// map inside a file is decoded, no index map (`sections`) is read
+const MAP_MAX_BYTES = 4194304; // 4 MiB: a larger map is not read
+const MAPS_MAX = 32; // parsed maps kept, the busiest files'
+const MAPS_MAX_BYTES = 16777216; // and 16 MiB of their text at most
+const MAP_MISSES_MAX = 512; // files known to have no map
+const MAP_SITES_MAX = 512; // positions kept with what their map said
+const MAP_FRAMES = 20; // frames of one stack asked, as codesafe's resolver asks a browser's
+const MAP_SEGMENT_MAX = 64; // characters of one segment; a valid one has 35 at most
+const MAP_MARK_EVERY = 256; // segments of one generated line between two marks, an empty one counted (lineIndex())
+const MAP_MARK_SIZE = 7; // numbers of one mark
+const MAP_UNMARKED_LINE_MAX = 16384; // segments of one line, empty ones counted, in a map without marks: each position reads its line whole
+const MAP_WAIT_MS = 250; // what a report waits for its files
+
+/** compiled file → its parsed map, the last used last */
+const maps = new Map();
+let mapsBytes = 0;
+/** compiled files without a map this client reads */
+const mapMisses = new Set();
+/** compiled file → the load under way: one read per map at a time */
+const mapLoads = new Map();
+/** `file:line:column` → {to, code}, the last used last (siteOf()) */
+const mapSites = new Map();
+
+/** a base64 digit's value by its character code; -1 for any other character */
+const VLQ_DIGITS = new Int8Array(128).fill(-1);
+[...'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'].forEach((digit, value) => {
+	VLQ_DIGITS[digit.charCodeAt(0)] = value;
+});
+/** the first five values of the segment segmentAt() read last, and where it ended */
+const SEGMENT = new Int32Array(5);
+let segmentEnd = 0;
+
+/**
+ * Reads the segment of `mappings` that starts at `from` into SEGMENT and
+ * answers how many values it holds, `segmentEnd` at the separator behind it.
+ * -1 for a malformed one: a character that is no digit, a value cut off or
+ * past 31 bits, a segment longer than MAP_SEGMENT_MAX
+ */
+function segmentAt(mappings, from) {
+	let count = 0;
+	let value = 0;
+	let shift = 0;
+	let at = from;
+	for (; at < mappings.length; at++) {
+		const code = mappings.charCodeAt(at);
+		// `,` ends a segment, `;` a generated line
+		if (code === 44 || code === 59) {
+			break;
+		}
+		const digit = code < 128 ? VLQ_DIGITS[code] : -1;
+		if (digit === -1 || at - from >= MAP_SEGMENT_MAX || shift > 30) {
+			return -1;
+		}
+		// the low five bits are the value's next ones, the least first
+		value += (digit & 31) * 2 ** shift;
+		// the sixth says the value goes on
+		if ((digit & 32) !== 0) {
+			shift += 5;
+			continue;
+		}
+		// the lowest bit is the sign
+		const size = Math.floor(value / 2);
+		if (size > 0x7fffffff) {
+			return -1;
+		}
+		// a sixth value has no place: a typed array drops what is written past its end
+		SEGMENT[count] = value % 2 === 1 ? -size : size;
+		count++;
+		value = 0;
+		shift = 0;
+	}
+	if (shift !== 0) {
+		return -1;
+	}
+	segmentEnd = at;
+	
+	return count;
+}
+
+/**
+ * What originalOf() reads `mappings` by. `lines`: where each generated line
+ * starts, and the source, line and column the segments before it carried
+ * there: four numbers a line, so one line is read alone. `marks`: the same
+ * inside a line, before every MAP_MARK_EVERY-th of its segments, an empty
+ * one between two commas counted as one: the line, the generated column
+ * reached, where the segment starts, the source, line and column carried,
+ * and whether the line named a source yet. A bundle written on one line is
+ * so read from the mark before a position, not from the line's start.
+ * `rising`: no generated column falls within its line. Only then does a
+ * mark stand before every later column, so a map in another order has no
+ * marks and its lines are read whole. null for such a map with a line of
+ * more than MAP_UNMARKED_LINE_MAX segments, which every position in it
+ * would cost; for a source, line or column carried past 31 bits, which
+ * the index does not hold and no source has; and for a text with a
+ * malformed segment: every value behind it would be wrong, and a frame
+ * named at a wrong line is worse than one named where it ran
+ */
+function lineIndex(mappings) {
+	const lines = [0, 0, 0, 0];
+	const marks = [];
+	let rising = true;
+	let line = 0;
+	let generated = 0;
+	// the commas of the line so far: one fewer than its segments
+	let commas = 0;
+	let longest = 0;
+	let named = 0;
+	let source = 0;
+	let sourceLine = 0;
+	let sourceColumn = 0;
+	let at = 0;
+	while (at < mappings.length) {
+		const code = mappings.charCodeAt(at);
+		if (code === 59) {
+			at++;
+			lines.push(at, source, sourceLine, sourceColumn);
+			longest = Math.max(longest, commas);
+			line++;
+			generated = 0;
+			commas = 0;
+			named = 0;
+			continue;
+		}
+		if (code === 44) {
+			at++;
+			commas++;
+			// counted by the comma, so a run of empty segments is marked as any other and read no further
+			if (commas % MAP_MARK_EVERY === 0) {
+				marks.push(line, generated, at, source, sourceLine, sourceColumn, named);
+			}
+			continue;
+		}
+		const count = segmentAt(mappings, at);
+		if (count === -1) {
+			return null;
+		}
+		generated += SEGMENT[0];
+		// a column that falls, or one past what a mark holds
+		rising = rising && SEGMENT[0] >= 0 && generated <= 0x7fffffff;
+		// a segment of one value names no source and carries nothing
+		if (count >= 4) {
+			source += SEGMENT[1];
+			sourceLine += SEGMENT[2];
+			sourceColumn += SEGMENT[3];
+			named = 1;
+			// past 31 bits the index would hold another number than the one carried
+			if (Math.abs(source) > 0x7fffffff || Math.abs(sourceLine) > 0x7fffffff || Math.abs(sourceColumn) > 0x7fffffff) {
+				return null;
+			}
+		}
+		at = segmentEnd;
+	}
+	if (rising === false && Math.max(longest, commas) >= MAP_UNMARKED_LINE_MAX) {
+		return null;
+	}
+	
+	return {lines: Int32Array.from(lines), marks: Int32Array.from(rising ? marks : []), rising};
+}
+
+/**
+ * Where in `marks` the last mark of a generated line (counted from 0) at or
+ * before a generated column starts; -1 where the line has none there
+ */
+function markBefore(marks, line, column) {
+	let low = 0;
+	let high = marks.length / MAP_MARK_SIZE;
+	while (low < high) {
+		const middle = (low + high) >>> 1;
+		const at = middle * MAP_MARK_SIZE;
+		if (marks[at] < line || (marks[at] === line && marks[at + 1] <= column)) {
+			low = middle + 1;
+		} else {
+			high = middle;
+		}
+	}
+	const last = (low - 1) * MAP_MARK_SIZE;
+	
+	return low > 0 && marks[last] === line ? last : -1;
+}
+
+/**
+ * The source position of a generated one, both counted from 1 as a stack
+ * writes them: {index, file, line, column}, by the last segment at or before
+ * the column that names a source — the rule codesafe's own resolver reads a
+ * browser's map by. null where the map says nothing about the position:
+ * a line it does not have reads as one without a segment. Where the columns
+ * only rise (lineIndex()) MAP_MARK_EVERY segments are read at most, however
+ * long the line is
+ */
+function originalOf(map, line, column) {
+	const at = (line - 1) * 4;
+	const {mappings, lines, marks, rising} = map;
+	const wanted = column - 1;
+	let position = lines[at];
+	let source = lines[at + 1];
+	let sourceLine = lines[at + 2];
+	let sourceColumn = lines[at + 3];
+	// the generated column starts anew on every line
+	let generated = 0;
+	let found = -1;
+	let foundLine = 0;
+	let foundColumn = 0;
+	// every segment before the mark stands at or before the column: the last that named a source is what the mark carries
+	const mark = markBefore(marks, line - 1, wanted);
+	if (mark !== -1) {
+		generated = marks[mark + 1];
+		position = marks[mark + 2];
+		source = marks[mark + 3];
+		sourceLine = marks[mark + 4];
+		sourceColumn = marks[mark + 5];
+		if (marks[mark + 6] === 1) {
+			found = source;
+			foundLine = sourceLine + 1;
+			foundColumn = sourceColumn + 1;
+		}
+	}
+	while (position < mappings.length) {
+		const code = mappings.charCodeAt(position);
+		if (code === 59) {
+			break;
+		}
+		if (code === 44) {
+			position++;
+			continue;
+		}
+		const count = segmentAt(mappings, position);
+		generated += SEGMENT[0];
+		// where the columns only rise, no segment behind this one stands at or before the column
+		if (rising && generated > wanted) {
+			break;
+		}
+		if (count >= 4) {
+			source += SEGMENT[1];
+			sourceLine += SEGMENT[2];
+			sourceColumn += SEGMENT[3];
+			if (generated <= wanted) {
+				found = source;
+				foundLine = sourceLine + 1;
+				foundColumn = sourceColumn + 1;
+			}
+		}
+		position = segmentEnd;
+	}
+	const file = map.sources[found] ?? '';
+	if (file === '' || foundLine < 1 || foundColumn < 1) {
+		return null;
+	}
+	
+	return {index: found, file, line: foundLine, column: foundColumn};
+}
+
+/**
+ * A source as its map names it, as a report names it: the path on this
+ * machine where the name is one (a relative name starts at the map's
+ * folder), the name itself where it is a URL, a bundler's own scheme or a
+ * path on another machine (NETWORK_PATH), which stays one on every system:
+ * joined to a folder it would read as a file of this machine's
+ */
+function sourcePath(dir, name) {
+	if (NETWORK_PATH.test(name)) {
+		return name;
+	}
+	if (name.startsWith('file://')) {
+		try {
+			return fileURLToPath(name);
+		} catch {
+			return name;
+		}
+	}
+	// a scheme has two characters at least: one is a drive's letter
+	if (/^[a-z][a-z0-9+.-]+:/i.test(name)) {
+		return name;
+	}
+	
+	return resolve(dir, name);
+}
+
+/** the map file beside a compiled file, parsed for originalOf(); null when it is none this client reads */
+async function readMap(file) {
+	const path = `${file}.map`;
+	const info = await stat(path);
+	if (!info.isFile() || info.size > MAP_MAX_BYTES) {
+		return null;
+	}
+	const text = await readFile(path, 'utf8');
+	const map = JSON.parse(text);
+	if (Number(map?.version) !== 3
+		|| typeof map.mappings !== 'string'
+		|| Array.isArray(map.sources) === false
+		|| map.sections !== undefined) {
+		return null;
+	}
+	const indexed = lineIndex(map.mappings);
+	if (indexed === null) {
+		return null;
+	}
+	// sourceRoot stands before every source's name, with one slash between
+	let root = typeof map.sourceRoot === 'string' ? map.sourceRoot : '';
+	if (root !== '' && root.endsWith('/') === false) {
+		root += '/';
+	}
+	const dir = dirname(file);
+	const contents = Array.isArray(map.sourcesContent) ? map.sourcesContent : [];
+	
+	return {
+		sources: map.sources.map((name) => (typeof name === 'string' && name !== '' ? sourcePath(dir, root + name) : '')),
+		contents: map.sources.map((name, index) => (typeof contents[index] === 'string' ? contents[index] : '')),
+		mappings: map.mappings,
+		...indexed,
+		bytes: text.length,
+	};
+}
+
+/**
+ * The parsed map of a compiled file, or null. Kept once read, a miss too: a
+ * file's map does not change while its process runs. Past MAPS_MAX maps or
+ * MAPS_MAX_BYTES of text the one unused longest goes
+ */
+async function mapOf(file) {
+	const known = maps.get(file);
+	if (known !== undefined) {
+		maps.delete(file);
+		maps.set(file, known);
+		
+		return known;
+	}
+	if (mapMisses.has(file)) {
+		return null;
+	}
+	let load = mapLoads.get(file);
+	if (load === undefined) {
+		load = readMap(file).catch(() => null).then((map) => {
+			mapLoads.delete(file);
+			if (map === null) {
+				mapMisses.add(file);
+				if (mapMisses.size > MAP_MISSES_MAX) {
+					mapMisses.delete(mapMisses.values().next().value);
+				}
+				
+				return null;
+			}
+			maps.set(file, map);
+			mapsBytes += map.bytes;
+			while (maps.size > MAPS_MAX || mapsBytes > MAPS_MAX_BYTES) {
+				const [oldest, dropped] = maps.entries().next().value;
+				maps.delete(oldest);
+				mapsBytes -= dropped.bytes;
+			}
+			
+			return map;
+		});
+		mapLoads.set(file, load);
+	}
+	
+	return load;
+}
+
+/**
+ * What its files say about a frame: `to`, its source position (null without
+ * a map that knows it), and, where `withCode` asks, `code`, the lines around
+ * it: the source's from the map, else from the source's own file, and the
+ * frame's own file's where no map knows the frame. Kept per position, so a
+ * frame that throws a thousand times is looked up once
+ */
+async function siteOf(frame, withCode) {
+	const key = `${frame.file}:${frame.line}:${frame.column}`;
+	let site = mapSites.get(key);
+	if (site === undefined) {
+		const map = mapsWanted() ? await mapOf(frame.file) : null;
+		site = {to: map === null ? null : originalOf(map, frame.line, frame.column)};
+	}
+	if (withCode && site.code === undefined) {
+		site.code = await codeOf(frame, site.to);
+	}
+	mapSites.delete(key);
+	mapSites.set(key, site);
+	if (mapSites.size > MAP_SITES_MAX) {
+		mapSites.delete(mapSites.keys().next().value);
+	}
+	
+	return site;
+}
+
+/** whether maps are read: the sourceMaps option, and sourceContext's answer where it is not set */
+function mapsWanted() {
+	return Boolean(config?.sourceMaps ?? config?.sourceContext);
+}
+
+/** the lines around a frame's source position `to`, or around the frame itself where `to` is null */
+async function codeOf(frame, to) {
+	if (to === null) {
+		return readWindow(frame.file, frame.line);
+	}
+	const map = await mapOf(frame.file);
+	const content = map?.contents[to.index] ?? '';
+	if (content !== '') {
+		return windowOf(content, to.line);
+	}
+	// the map carries no text: the source's own file, if it is one a frame may name
+	if (isAbsolute(to.file) === false || NETWORK_PATH.test(to.file) || SOURCE_FILE.test(to.file) === false) {
+		return null;
+	}
+	
+	return readWindow(to.file, to.line);
+}
+
+/**
+ * A stack with every frame a source map knows written at its source
+ * position, the first MAP_FRAMES frames below the header: the position it
+ * ran at is swapped for the source's inside the line, and kept behind it as
+ * `[was x.js:812:15]` — the form codesafe's resolver gives a browser's
+ * stack. null where no line changed
+ */
+async function sourceStack(stack, header) {
+	if (typeof stack !== 'string' || mapsWanted() === false) {
+		return null;
+	}
+	const cut = headerLength(stack, header);
+	const lines = stack.slice(cut).split('\n');
+	let asked = 0;
+	let changed = false;
+	for (let index = 0; index < lines.length && asked < MAP_FRAMES; index++) {
+		const frame = frameOf(lines[index]);
+		if (frame === null) {
+			continue;
+		}
+		asked++;
+		const {to} = await siteOf(frame, false);
+		// the position stands in its line once, or swapping it would be a guess
+		if (to === null || lines[index].split(frame.text).length !== 2) {
+			continue;
+		}
+		const source = `${to.file}:${to.line}:${to.column}`;
+		lines[index] = `${lines[index].replace(frame.text, () => source)} [was ${basename(frame.file)}:${frame.line}:${frame.column}]`;
+		changed = true;
+	}
+	
+	return changed ? stack.slice(0, cut) + lines.join('\n') : null;
+}
+
+/**
+ * What the files on disk add to each event of a report, one entry per
+ * reportException() site, each key only where something was found:
+ * `backtrace` (sourceStack()); `file`, `line` and `compiledFile` where a map
+ * knows the throw site and the event is named by it; `code`, the lines
+ * around it, where sourceContext is on. Never throws
+ */
+async function located(sites) {
+	const found = [];
+	for (const {stack, header, frame, named} of sites) {
+		const entry = {};
+		try {
+			const backtrace = await sourceStack(stack, header);
+			if (backtrace !== null) {
+				entry.backtrace = backtrace;
+			}
+			if (frame !== null) {
+				const site = await siteOf(frame, Boolean(config?.sourceContext));
+				if (site.to !== null && named) {
+					entry.file = site.to.file;
+					entry.line = site.to.line;
+					// what the issue is grouped by: codesafe keeps the issue it had
+					entry.compiledFile = frame.file;
+				}
+				if (site.code) {
+					entry.code = site.code;
+				}
+			}
+		} catch {
+			// this event goes as it was read
+		}
+		found.push(entry);
+	}
+	
+	return found;
+}
+
+/** a promise's answer, or null once it has taken `ms`: the work goes on and its answer is dropped */
+async function within(pending, ms) {
+	let timer = null;
+	try {
+		return await Promise.race([
+			pending,
+			new Promise((done) => {
+				timer = setTimeout(done, ms, null);
+			}),
+		]);
+	} finally {
+		clearTimeout(timer);
+	}
 }
 
 /** call-site stack, minus the Error line, this helper and the wrapper; capped at 2000 chars */

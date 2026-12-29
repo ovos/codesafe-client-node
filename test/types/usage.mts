@@ -71,6 +71,11 @@ const address: string = codesafe.clientAddress(req, ['10.0.0.0/8']);
 const kinds: SecurityKind[] = codesafe.SECURITY_KINDS;
 koa.use(codesafe.koaRefusals({user: (host: Context) => host.state.user?.id}));
 express.use(codesafe.expressRefusals({user: (host: Request) => host.user?.id}));
+// the watch on the event loop, for a host that mounts neither of the two above
+koa.use(codesafe.koaRequests());
+express.use(codesafe.expressRequests());
+const looked: void = codesafe.stallCheck();
+const deployable: string = codesafe.serviceName('Upload Service');
 
 // the Shield
 const kernelOptions: KernelOptions = {
@@ -93,6 +98,7 @@ const shieldOptions: ShieldOptions = {
 	can: (host: Context, capability) => (host.state.user ? capability === 'read' : null),
 	roles: ['admin', 'owner'],
 	later: true,
+	credential: (host: Context) => host.req.headers.authorization !== undefined,
 	options: {[Wordpress.OPTION_REST_PREFIX]: 'wp-json'},
 };
 koa.use(koaShield(kernel, shieldOptions));
@@ -121,6 +127,9 @@ codesafe.init({
 	url: env.CODESAFE_URL,
 	key: env.CODESAFE_KEY,
 	rollups: true,
+	service: 'upload',
+	stallMs: 500,
+	sourceMaps: false,
 	rollupExtra: (minute) => kernel.hits(minute),
 	shieldNudge: (version) => kernel.nudge(version),
 });

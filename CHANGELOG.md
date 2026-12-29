@@ -3,6 +3,69 @@
 Each entry names the wire string the client sends with every report (`CLIENT`, `node-client/<date>.<n>`),
 which is how a codesafe instance shows what a service runs.
 
+## 1.0.6
+
+2026-12-29. Wire string `node-client/2026.12.29.3`. The client module and `shield.mjs` change;
+`shield-wordpress.mjs` is the file of 1.0.4, byte for byte. A host's code changes nowhere unless it takes one of
+the new options. Update the codesafe instance first, as for every version: an instance from before this one
+reads the new fields as nothing and would open each report of a mapped frame as a new issue.
+
+- **A service that runs compiled code is reported at its source.** The client reads the map a build wrote
+  beside a compiled file (`build/x.js.map` beside `build/x.js`) and reports a frame at its source: the event's
+  file and line are the source's, the lines under the frame are the source's, and the stack's first 20 frames
+  read `at run (/app/src/x.ts:27:9) [was x.js:39:15]`. The file the frame ran as travels as `compiledFile`,
+  and codesafe groups by it, so a service that takes this version keeps its issues. Not read: a map named by a
+  `sourceMappingURL` comment, an inline map, an index map, a map of more than 4 MiB and a map anywhere but
+  beside the file; nothing is fetched. `init({sourceMaps: false})` switches it off; unset, it follows
+  `sourceContext`. A service started with `--enable-source-maps` sends no `compiledFile` and nothing changes
+  for it. A rule's file condition is matched against the source's file from now on, so a rule that names a
+  compiled file's ending stops matching a mapped report.
+- **An event loop that stood still is reported.** One request that computes for half a minute keeps every
+  other request of the process waiting, and no error says so. The client watches for it: a timer that fires
+  late by more than the limit is a standstill, and where requests were open then it reports a message at
+  WARNING, "the event loop stood still for 31.0 s (open requests: 7, taken up right after: 3)", with 20 of
+  the requests that were open through it: how long each had been open, its method, its path without the query
+  and, for a GraphQL call, its operation's name. No address, no user and nothing else of a body. The list
+  starts with the requests answered as the loop moved again, each line saying so: a request that computes for
+  seconds and answers in the same turn is such a one, so it is the first to look at. It is no proof of which
+  request stopped the loop. Not reported: a standstill nobody waited for, a second one within a minute, and
+  anything where `logLevel` is under 4. A host that mounts `koaRefusals()` or `expressRefusals()` has it by
+  itself; another mounts the new `koaRequests()` or `expressRequests()` before its own middleware.
+  `init({stallMs})` sets the limit: 2,000 ms by default, 500 at least, `0` or `false` for no watch.
+- **Several deployables of one project keep each its package list.** An application of several deployables, an
+  API beside an upload service, each with a lock file of its own, reported all lists under the project's one
+  key, and each report replaced the other's: the packages of whichever service reported first were never
+  checked for a vulnerable version. `init({service: 'upload'})` names the deployable, and codesafe keeps its
+  list beside the others'. The name is made to fit (`serviceName()`: lower case, anything outside letters,
+  digits, `-` and `_` a dash, 32 at most). A service that names none reports as before.
+- **The first look can be told that a request carries nothing to sign in by.** An app that learns who is
+  signed in only inside its routes has the Shield look twice (`later: true`). Its first look could not tell the
+  caller, so a listed address and a rule for visitors refused only where a route asked for the second look: a
+  route that answers 401, and a path no route takes, were counted and served. `koaShield()` and
+  `expressShield()` take `credential`, a function of the request that answers whether it carries anything a
+  caller could be signed in by; a request it answers `false` for is judged at the first look as a visitor's.
+  Only `false` says so, and it is read only with `later: true` and without `authed`.
+- **A request held at the first look is asked about again where its body adds a reason.** For a host that
+  looks twice: a request held at a first look that knows the caller is asked about once more at the second
+  look where its body arms it with a mark or a watching rule the first had not read, two questions at most.
+  With the project's hold off such a request is reported twice as one that would be held.
+- **A function that answers with a promise is read as no answer.** A function a middleware is given (`authed`,
+  `user`, `session`, `staff`, `credential`, `can`, `nonce`) answers at once or not at all. One that returned a
+  rejecting promise ended the process, and a `user` given as a promise named every caller `[object Promise]`.
+  A promise is now read as no answer and its rejection is taken.
+- **A sign-in path may name a folder.** A project's own sign-in paths were whole paths, so an application that
+  names the sign-in provider or the tenant in the path could not list them, and a person behind a listed
+  address did not reach the provider's callback. A line that ends in `/*` behind a folder's name, set on the
+  codesafe instance, is a sign-in folder: every path below it passes a listed address, however deep, never the
+  folder itself. A path passes only as sent without a run of slashes or a dot segment. A kernel from before
+  compares such a line as a whole path, so nothing below the folder passes there until it is updated.
+- **The README says where the Shield's store belongs in containers:** on a volume that outlives the
+  container. A store in the container's own file system is gone with it, and a container that starts while
+  codesafe cannot be reached then runs without any rules until its first pull succeeds.
+- **Declarations:** `sourceMaps`, `stallMs` and `service` on `init()`'s options, `credential` on the Shield
+  middlewares' options, and the new `koaRequests()`, `expressRequests()`, `requestOpened()`, `stallCheck()`
+  and `serviceName()`.
+
 ## 1.0.5
 
 2026-12-29. Wire string `node-client/2026.12.28.1`. The client module and `shield.mjs` change;

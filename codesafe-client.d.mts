@@ -127,10 +127,26 @@ export interface InitOptions {
 	scrub?: RegExp[] | null;
 	/** attach the source lines around an error's top frame. Default true. */
 	sourceContext?: boolean;
+	/**
+	 * Read the source map a build wrote beside a compiled file (`x.js.map` beside `x.js`) and report a
+	 * frame at its source's file, line and column. Unset or null: as `sourceContext`. No map is fetched.
+	 */
+	sourceMaps?: boolean | null;
 	/** register the client's uncaughtException handler, which exits the process. Default true. */
 	handleUncaught?: boolean;
 	/** register the client's unhandledRejection handler. Default true. */
 	handleRejections?: boolean;
+	/**
+	 * From how many ms on an event loop that stood still is reported, with the requests open then.
+	 * Default 2000, 500 at least; 0 or false for no watch.
+	 */
+	stallMs?: number | false;
+	/**
+	 * The deployable's name where one project's application is several, each with a lock file of its
+	 * own: codesafe keeps its package list beside the others'. Lower-case letters, digits, `-` and `_`,
+	 * 32 at most; anything else is made to fit (serviceName()). Default '': none named.
+	 */
+	service?: string;
 	/** error reports a minute at most. Default 60. */
 	maxPerMinute?: number;
 	/** report404() events a minute at most. Default 30. */
@@ -279,6 +295,30 @@ export function koaRefusals(options?: RefusalsOptions): (ctx: any, next: () => P
 /** reportRefused() as an Express or connect middleware. */
 export function expressRefusals(options?: RefusalsOptions): (req: any, res: any, next: (error?: any) => void) => void;
 
+/**
+ * Notes a request as open until its answer is done, for the report of an event loop that stood still.
+ * koaRefusals() and expressRefusals() call it, and koaRequests() and expressRequests() for a host that
+ * mounts neither. `body` gives the parsed body when it is asked, for a GraphQL operation's name.
+ * Never throws.
+ */
+export function requestOpened(
+	request: RequestLike | null | undefined,
+	response: ResponseLike | null | undefined,
+	body?: () => unknown,
+): void;
+
+/** requestOpened() as a Koa middleware, for a host that mounts no koaRefusals(). Mount it before the app's own. */
+export function koaRequests(): (ctx: any, next: () => Promise<any>) => Promise<any>;
+
+/** The same for Express and connect. */
+export function expressRequests(): (req: any, res: any, next: (error?: any) => void) => void;
+
+/**
+ * One look of the watch on the event loop: how late it comes is how long the loop stood still. The
+ * watch's own timer calls it. `now` is on performance.now()'s clock. Never throws.
+ */
+export function stallCheck(now?: number): void;
+
 /** Counts one finished response into the minute's traffic counters. Does nothing without init()'s `rollups`. */
 export function observeRequest(info: RequestObservation): void;
 
@@ -353,6 +393,12 @@ export function inventoryDue(stamp: string, now?: number): boolean;
 
 /** The wait until the next inventory after an answer, in ms. */
 export function inventoryDelay(status: number): number;
+
+/**
+ * init()'s `service` as codesafe takes it: lower case, anything outside letters, digits, `-` and `_` a
+ * dash, 32 at most; '' when none is named. Default: the name init() was given.
+ */
+export function serviceName(value?: unknown): string;
 
 /** The patterns given as init()'s `scrub`, as the Shield kernel reads them. */
 export function ownPatterns(): {texts: RegExp[]};

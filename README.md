@@ -28,9 +28,9 @@ The same rules are judged the same way by the PHP kernel in
 
 ## Status
 
-1.0.5 is the current version; [CHANGELOG.md](CHANGELOG.md) says what each version holds. A version is released
+1.0.6 is the current version; [CHANGELOG.md](CHANGELOG.md) says what each version holds. A version is released
 as a tag of this repository and not on the npm registry: install it with
-`npm install github:ovos/codesafe-client-node#v1.0.5`.
+`npm install github:ovos/codesafe-client-node#v1.0.6`.
 
 ## Requirements
 
@@ -72,6 +72,18 @@ Beside `captureException` and `captureMessage`:
 up amid a request's body (an error of type `request.aborted`) is taken at INFO, so it is sent only with
 `logLevel: 6`, and codesafe makes no issue of an INFO event unless the project is set to.
 
+A service that runs compiled code is reported at its source. Where a build wrote a map beside a compiled file
+(`build/x.js.map` beside `build/x.js`), the event names the source's file and line, the lines under the frame are
+the source's, and the stack's first 20 frames read `at run (/app/src/x.ts:27:9) [was x.js:39:15]`. Only that map
+is read: no `sourceMappingURL` comment is followed, no inline map decoded and nothing fetched.
+`init({sourceMaps: false})` switches it off; unset, it follows `sourceContext`. A service started with
+`--enable-source-maps` needs none of it.
+
+Where one project's application is several deployables, an API beside an upload service, each with a lock file of
+its own, name each one: `init({service: 'upload'})`. codesafe then keeps each one's package list beside the
+others' and checks all of them for vulnerable versions; without a name the lists of two services replace each
+other. Lower-case letters, digits, `-` and `_`, 32 at most.
+
 Every option and call is documented at the top of [`codesafe-client.mjs`](codesafe-client.mjs).
 
 ## The Shield
@@ -101,6 +113,11 @@ Mount it before the routes and after the session or token middleware. `expressSh
 Express. A host in front of WordPress also loads `@ovos-media/codesafe-client/shield-wordpress` and passes
 `platforms: [wordpress]` to the kernel. The header of [`shield.mjs`](shield.mjs) describes the rule grammar,
 the limits and what the kernel does when codesafe cannot be reached.
+
+The store is the file the kernel keeps the pulled rules in, so a start without codesafe still has them. In
+containers, name a path on a volume that outlives the container. A store in the container's own file system, its
+temp folder included, is gone with the container, and a container that starts while codesafe cannot be reached
+then runs without any rules, a person's blocks and the virtual patches included, until its first pull succeeds.
 
 ### Who runs the app
 
@@ -147,6 +164,21 @@ The second look does not ask what became of the answer. A caller who sends a req
 in a Node app, so that caller's request is judged as one whose caller waits, and a refusal ends it though nobody
 reads the answer. This comes with 1.0.3: a host that judges twice enforces only from that version on.
 
+The first look can be told which requests are nobody's who is signed in. `credential` answers whether the request
+carries anything the app could sign its caller in by, before any of it is checked:
+
+```js
+app.use(koaShield(kernel, {
+	consent,
+	later: true,
+	credential: (ctx) => Boolean(ctx.get('authorization') || ctx.cookies.get('session')),
+}));
+```
+
+A request it answers `false` for is judged at the first look as a visitor's: a listed address and a rule for
+visitors refuse it there, before any route, which covers the routes that answer 401 without asking for the second
+look and the paths no route takes. Only `false` says so; any other answer leaves the caller to the second look.
+
 ### The refusals of one account
 
 ```js
@@ -157,6 +189,30 @@ Mounted before the routes, it reports each 403 the app answers a signed-in user;
 answer is done. codesafe counts how many different requests one account was refused within minutes and marks
 the account that keeps trying what it may not reach. `expressRefusals()` is the same for Express, and
 `reportRefused(request, response, userId)` is the call behind both.
+
+### An event loop that stood still
+
+A Node service answers every request of a process on one loop: one request that computes for half a minute keeps
+all the others waiting, and no error says so. The client watches for it. A timer that fires late by more than the
+limit is a standstill, and where requests were open through it the client reports a warning: how long the loop
+stood still, how many requests were open and 20 of them, each with how long it had been open, its method, its
+path without the query and, for a GraphQL call, its operation's name. No address, no user and nothing else of a
+body.
+
+The list starts with the requests that were answered as the loop moved again, each line saying so:
+`31.0 s POST /graphql SaveCourse, answered as the loop moved again`. Such a request was running when the loop
+stood still, or was answered right behind it, so it is the first one to look at. It is no proof of which request
+stopped the loop. The requests still open follow, the newest first.
+
+A host that mounts `koaRefusals()` or `expressRefusals()` has the watch by itself. Another mounts `koaRequests()`
+or `expressRequests()` before its own middleware:
+
+```js
+app.use(codesafe.koaRequests());
+```
+
+`init({stallMs})` sets the limit: 2,000 ms by default, 500 at least, `0` or `false` for no watch. Not reported: a
+standstill nobody waited for, a second one within a minute, and anything where `logLevel` is under 4.
 
 ## TypeScript
 
@@ -201,9 +257,12 @@ const codesafe = require('@ovos-media/codesafe-client') as typeof import('@ovos-
   arrival and keeps the original encrypted for an audited reveal.
 - An error's report names the file and the line it was thrown at and carries the source lines around that line,
   five before and five after, of a JavaScript or TypeScript source file on this machine alone.
-  `init({sourceContext: false})` sends no source lines.
+  `init({sourceContext: false})` sends no source lines. Where a build's map sits beside a compiled file, the
+  position and the lines are the source's; `init({sourceMaps: false})` reads no map.
 - The inventory names installed packages and their exact versions from the lock file, never a path or a URL.
   `init({inventory: false})` turns it off.
+- The report of an event loop that stood still lists the open requests by method and path without the query, and
+  a GraphQL call's operation name. `init({stallMs: 0})` turns the watch off.
 - Reports are capped per minute, so an error storm or a scan cannot flood the instance.
 
 ## Development
