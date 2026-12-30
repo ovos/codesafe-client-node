@@ -179,6 +179,10 @@ A request it answers `false` for is judged at the first look as a visitor's: a l
 visitors refuse it there, before any route, which covers the routes that answer 401 without asking for the second
 look and the paths no route takes. Only `false` says so; any other answer leaves the caller to the second look.
 
+An app whose sign-in form is on its home page cannot name `/` among the project's sign-in paths, since codesafe
+refuses that one. Let `credential` answer `true` for the path `/` alone: that leaves the page to the second look,
+as without the option, and a page that asks for none is only watched.
+
 ### The refusals of one account
 
 ```js
