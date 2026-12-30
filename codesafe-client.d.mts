@@ -12,6 +12,8 @@ export type SecurityKind =
 	| 'rate_limited'
 	| 'validation_refused'
 	| 'privileged_action'
+	| 'account_created'
+	| 'password_reset'
 	| 'shield_observe'
 	| 'shield_block'
 	| 'shield_rate'
@@ -151,10 +153,12 @@ export interface InitOptions {
 	maxPerMinute?: number;
 	/** report404() events a minute at most. Default 30. */
 	max404PerMinute?: number;
-	/** reportRefusal() events a minute at most, `auth_success` counted apart. Default 60. */
+	/** reportRefusal() events a minute at most; `auth_success` and the two account kinds are counted apart. Default 60. */
 	maxSecurityPerMinute?: number;
 	/** reportRefusal('auth_success') events a minute at most: a wave of failed logins cannot spend them. Default 20. */
 	maxAuthSuccessPerMinute?: number;
+	/** reportRefusal('account_created') and ('password_reset') events a minute at most, a budget of their own. Default 60. */
+	maxAccountsPerMinute?: number;
 	/** the Shield's own reports a minute at most. Default 60. */
 	maxShieldPerMinute?: number;
 	/** send per-minute traffic counters, fed by observeRequest(). Default false. */
@@ -274,7 +278,9 @@ export function report404(path: string, extra?: ReportExtra): Promise<void>;
 
 /**
  * Reports a refusal the app made on purpose as a security event. `priority` 0 to 7 names a more
- * severe one than the kind's own; a less severe one is ignored.
+ * severe one than the kind's own; a less severe one is ignored. `account_created` is for a sign-up a
+ * person completed and `password_reset` for a reset that went through, each with the account as
+ * `userId`: never for accounts an import or an administrator creates.
  */
 export function reportRefusal(kind: SecurityKind, message?: string, extra?: ReportExtra, priority?: number | null): Promise<void>;
 
@@ -321,6 +327,13 @@ export function stallCheck(now?: number): void;
 
 /** Counts one finished response into the minute's traffic counters. Does nothing without init()'s `rollups`. */
 export function observeRequest(info: RequestObservation): void;
+
+/**
+ * Counts one login into the minute's traffic counters: `true` for one that worked, `false` for one the app
+ * refused. Two numbers a minute, no account and no address. Call it once per attempt, where the app decides.
+ * Does nothing without init()'s `rollups`, and for anything but true or false. Never throws.
+ */
+export function observeLogin(ok: boolean): void;
 
 /** Tells codesafe a release shipped. `release` defaults to init()'s. Whether codesafe accepted it. */
 export function announceRelease(release?: string, options?: ReleaseOptions): Promise<boolean>;

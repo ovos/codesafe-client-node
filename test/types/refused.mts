@@ -21,6 +21,8 @@ codesafe.init({features: {shield: true}});
 codesafe.init({service: ['api', 'upload']});
 // @ts-expect-error the limit is a number of ms, or false for no watch
 codesafe.init({stallMs: true});
+// @ts-expect-error a login worked or was refused
+codesafe.observeLogin('worked');
 // @ts-expect-error a request counts under a route, or under null for none
 codesafe.observeRequest({status: 200, method: 'GET'});
 // @ts-expect-error an address is read off a request

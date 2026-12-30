@@ -28,9 +28,9 @@ The same rules are judged the same way by the PHP kernel in
 
 ## Status
 
-1.0.6 is the current version; [CHANGELOG.md](CHANGELOG.md) says what each version holds. A version is released
+1.0.7 is the current version; [CHANGELOG.md](CHANGELOG.md) says what each version holds. A version is released
 as a tag of this repository and not on the npm registry: install it with
-`npm install github:ovos/codesafe-client-node#v1.0.6`.
+`npm install github:ovos/codesafe-client-node#v1.0.7`.
 
 ## Requirements
 
@@ -62,9 +62,10 @@ Beside `captureException` and `captureMessage`:
 | Call | What it reports |
 |---|---|
 | `report404(path, extra)` | a request that matched no route, as an access event and not an error |
-| `reportRefusal(kind, message, extra)` | a refusal the app made on purpose: `auth_failure`, `csrf_reject`, `permission_denied`, `rate_limited` … |
+| `reportRefusal(kind, message, extra)` | a refusal the app made on purpose: `auth_failure`, `csrf_reject`, `permission_denied`, `rate_limited` …; and an account's own life: `account_created` for a sign-up a person completed, `password_reset` for a reset that went through |
 | `reportRefused(request, response, userId)` | a 403 the app answered a signed-in user, by the request it refused; the middlewares `koaRefusals({user})` and `expressRefusals({user})` call it for every answer |
 | `observeRequest({status, method, route, authed})` | one finished response, counted into per-minute traffic counters (`init({rollups: true})`) |
+| `observeLogin(ok)` | one login, `true` for one that worked and `false` for one the app refused, counted into the same counters: two numbers a minute, no account and no address |
 | `announceRelease(release, options)` | a deploy |
 | `flush(timeoutMs)` | resolves when the reports on the wire have settled, before a `process.exit()` |
 

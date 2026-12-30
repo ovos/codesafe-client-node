@@ -84,7 +84,13 @@
  * a kernel whose host cannot is served the threat section to observe. One
  * built with `later` and no `authed` adds `caller-later`: it tells at a
  * request's second look alone, and with `credential` it says at the first
- * which requests carry nothing a caller could be signed in by.
+ * which requests carry nothing a caller could be signed in by. The pull
+ * names that as well: `credential` behind `caller-later` where the option
+ * was given, `credential-unknown` where it was not.
+ *
+ * A match rule on one address (Ruleset.isAddress()) is counted apart: a
+ * kernel keeps ADDRESS_RULES_MAX of them beside its RULES_MAX match and rate
+ * rules and names `address-rules`, so the door sends it that many.
  *
  * Virtual patches, as in PHP (kind `vpatch`): `{who, conditions: [{target,
  * decode, test, value, ci}]}`, every condition holding over the request as
@@ -116,7 +122,7 @@
  * whose `spared` is its `entry` (Store's takeHits()), as in PHP.
  *
  * Threat addresses, as in PHP: a `threats` section `{mode, pass,
- * pass_exact, addresses}` for a kernel naming `threat`, judged before every
+ * pass_exact, addresses, ids}` for a kernel naming `threat`, judged before every
  * rule — a listed address not signed in and not on its way to sign in (the
  * script it runs ends in a `pass` path — and so does the script the server
  * says it runs, where Facts were given one, for a `pass` naming a `.php` —
@@ -5306,7 +5312,7 @@ export class Ruleset {
 	 * toRecord() writes back and fromRecord() checks again on every read; `platforms` the names of the modules the
 	 * ruleset was pulled with, sealed into the record: a kernel reads back only a record pulled with its own
 	 * (fromRecord()), so kernels with different modules never share a store; `dropped` the ids of the rules the door
-	 * served that this kernel left out — past RULES_MAX or VPATCHES_MAX, or refused by its own checks (wellFormed(),
+	 * served that this kernel left out — past RULES_MAX, ADDRESS_RULES_MAX or VPATCHES_MAX, or refused by its own checks (wellFormed(),
 	 * reachesEverything()) — every one, in the door's order, sealed too: a read leaves them out again, and the next
 	 * pull names the first DROPPED_MAX (Kernel.HEADER_DROPPED). The PHP twin stores only the rules it kept, so its
 	 * record needs no more than the hundred it names. `signIn` the door's sign-in lists (signIn()); `stepped` the
@@ -5368,6 +5374,15 @@ export class Ruleset {
 	static KIND_THREAT = 'threat';
 	static THREAT_RULE = 0;
 	static THREATS_MAX = 5000;
+	/**
+	 * A person's block has a number of its own, above every rule's id and of ten digits at most: the threat section's
+	 * `ids` names it for the address, THREAT_IDS_MAX of them at most, and a request from that address is counted under it
+	 * beside THREAT_RULE (Kernel's count()), so codesafe says of each block how often it refused. A pull that names
+	 * `threat-ids` is sent them
+	 */
+	static THREAT_ID_MIN = 4000000000;
+	static THREAT_ID_MAX = 9999999999;
+	static THREAT_IDS_MAX = 200;
 	static PASSES_MAX = 20;
 	static PASS_MAX = 100;
 	/**
@@ -5376,6 +5391,11 @@ export class Ruleset {
 	 */
 	static RULES_MAX = 25;
 	static VPATCHES_MAX = 100;
+	/**
+	 * the most match rules on one address (isAddress()) a kernel keeps beside them: each costs one comparison a
+	 * request, and a pull that names `address-rules` is sent them apart from the RULES_MAX
+	 */
+	static ADDRESS_RULES_MAX = 200;
 	/** the ids of rules a pull left out (dropped) the next pull's header and the log name at most */
 	static DROPPED_MAX = 100;
 	/** the step backs a record keeps at most: one per virtual patch a kernel keeps */
@@ -5449,7 +5469,9 @@ export class Ruleset {
 	 * each kind — `pass` (a path ending) and `pass_exact` (a whole path, or
 	 * `/folder/*` for every path below a folder), the second kept only when
 	 * one is left — at most THREATS_MAX addresses
-	 * in canonical form as a lookup object; null when there is none
+	 * in canonical form as a lookup object, and `ids`, the numbers of a
+	 * person's blocks by address (isBlockId()), for the addresses kept and
+	 * THREAT_IDS_MAX at most, left out when none is; null when there is none
 	 */
 	static threats(section) {
 		if (!section || typeof section !== 'object' || Array.isArray(section) || [MODE_OBSERVE, MODE_BLOCK, MODE_PROVEN].includes(section.mode) === false
@@ -5479,8 +5501,27 @@ export class Ruleset {
 			}
 		}
 		
-		// `pass_exact` only where an exact path is kept: a section without one holds its `pass` paths alone
-		return {mode: section.mode, pass, ...(exact.length > 0 ? {pass_exact: exact} : {}), addresses};
+		const ids = {};
+		let numbered = 0;
+		const named = section.ids !== null && typeof section.ids === 'object' && Array.isArray(section.ids) === false ? section.ids : {};
+		for (const [address, id] of Object.entries(named)) {
+			if (numbered >= Ruleset.THREAT_IDS_MAX) {
+				break;
+			}
+			const canonical = Ruleset.canonical(address);
+			if (canonical !== '' && addresses[canonical] !== undefined && ids[canonical] === undefined && Ruleset.isBlockId(id)) {
+				ids[canonical] = id;
+				numbered++;
+			}
+		}
+		
+		// `pass_exact` only where an exact path is kept, `ids` only where a block is numbered: a section without them keeps its shape
+		return {mode: section.mode, pass, ...(exact.length > 0 ? {pass_exact: exact} : {}), addresses, ...(numbered > 0 ? {ids} : {})};
+	}
+	
+	/** whether a value is the number of a person's block: an integer above every rule's id, of ten digits at most */
+	static isBlockId(id) {
+		return Number.isSafeInteger(id) && id > Ruleset.THREAT_ID_MIN && id <= Ruleset.THREAT_ID_MAX;
 	}
 	
 	/** an address in the form PHP's inet_ntop(inet_pton()) writes — the `::ffff:` form unwrapped first, v6 per RFC 5952; '' when it is none */
@@ -6150,14 +6191,16 @@ export class Ruleset {
 	
 	/**
 	 * The well-formed rules within the door's caps, in the door's order: at
-	 * most RULES_MAX match and rate rules and VPATCHES_MAX virtual patches —
+	 * most RULES_MAX match and rate rules, ADDRESS_RULES_MAX match rules on
+	 * one address beside them and VPATCHES_MAX virtual patches (slotOf()) —
 	 * what is past them is dropped, so no door serves a kernel more work per
 	 * request than codesafe's would. At the pull (`pulled`) a match rule that
 	 * would refuse every visitor is dropped too, and named in the record's
 	 * `dropped`, which a read leaves out again (fromRecord())
 	 */
 	static kept(rules, platforms = [], pulled = false) {
-		const kept = {match: 0, vpatch: 0};
+		const kept = {match: 0, vpatch: 0, address: 0};
+		const caps = {match: Ruleset.RULES_MAX, vpatch: Ruleset.VPATCHES_MAX, address: Ruleset.ADDRESS_RULES_MAX};
 		
 		// the gate's work over every pattern within one budget (RegexGate.pulling()): a rule past it is left out
 		return RegexGate.pulling(() => rules.filter((rule) => {
@@ -6165,8 +6208,8 @@ export class Ruleset {
 				|| (pulled && Ruleset.isVpatch(rule) === false && Ruleset.isRate(rule) === false && Ruleset.reachesEverything(rule))) {
 				return false;
 			}
-			const slot = Ruleset.isVpatch(rule) ? 'vpatch' : 'match';
-			if (kept[slot] >= (slot === 'vpatch' ? Ruleset.VPATCHES_MAX : Ruleset.RULES_MAX)) {
+			const slot = Ruleset.slotOf(rule);
+			if (kept[slot] >= caps[slot]) {
 				return false;
 			}
 			kept[slot]++;
@@ -6204,6 +6247,39 @@ export class Ruleset {
 	
 	static isVpatch(rule) {
 		return (rule?.kind ?? 'match') === KIND_VPATCH;
+	}
+	
+	/**
+	 * Whether a match rule names one address: on the ip field, an `equals` whose value is an address, or a `cidr`
+	 * with a bare address or a prefix as long as the address (/32, /128 of IPv6). It costs one comparison a request,
+	 * so it is counted against a cap of its own (slotOf()) — the PHP twin's and the door's, case for case
+	 */
+	static isAddress(rule) {
+		if (Ruleset.isRate(rule) || Ruleset.isVpatch(rule) || rule?.field !== 'ip' || typeof rule.value !== 'string') {
+			return false;
+		}
+		const value = phpTrim(rule.value);
+		const slash = value.indexOf('/');
+		const packed = Kernel.pack(slash === -1 ? value : value.slice(0, slash));
+		if (packed === null) {
+			return false;
+		}
+		if (slash === -1) {
+			return rule.op === 'equals' || rule.op === 'cidr';
+		}
+		const bits = value.slice(slash + 1);
+		
+		// a prefix shorter than the address is a range; an `equals` never reads one
+		return rule.op === 'cidr' && /^\d{1,3}$/.test(bits) && Number(bits) === packed.length * 8;
+	}
+	
+	/** the cap a rule is counted against (kept()): the virtual patches', the one-address rules' or the match and rate rules' */
+	static slotOf(rule) {
+		if (Ruleset.isVpatch(rule)) {
+			return 'vpatch';
+		}
+		
+		return Ruleset.isAddress(rule) ? 'address' : 'match';
 	}
 	
 	/**
@@ -7178,9 +7254,11 @@ static DOOR = '/api/v1/shield';
 	/**
 	 * what this kernel can judge: the door serves only these, and `block` only to a mode-block reader; observe-all: an
 	 * observe never ends judgement; trial: it reads a machine block's `trial` and the payload's `sign_in`; inside: it
-	 * reads the tests `inside` and `cloud_metadata`; json-values: it reads the target of that name
+	 * reads the tests `inside` and `cloud_metadata`; json-values: it reads the target of that name; address-rules: it
+	 * keeps Ruleset.ADDRESS_RULES_MAX match rules on one address beside its match and rate rules; threat-ids: it counts
+	 * a request from an address a person blocked under the block's number too
 	 */
-	static KINDS = 'match,rate,threat,vpatch,mode-block,observe-all,trial,limits,hold,inside,json-values';
+	static KINDS = 'match,rate,threat,vpatch,mode-block,observe-all,trial,limits,hold,inside,json-values,address-rules,threat-ids';
 	/**
 	 * the Sec-Fetch-Site of a request a page of this site sent: the only one a refusal keeps an offer for (#offered()).
 	 * Never `none` — a link opened from a mail app or typed — and never a request without the header
@@ -7218,6 +7296,18 @@ static DOOR = '/api/v1/shield';
 	 * second look comes for. A door that does not know the word reads KIND_CALLER as before
 	 */
 	static KIND_CALLER_LATER = 'caller-later';
+	/**
+	 * named behind KIND_CALLER_LATER by a kernel whose host says at a request's first look whether it carries
+	 * anything a caller could be signed in by (an adapter given `credential`): a request that carries nothing is
+	 * judged there as a visitor's, so a listed address is refused before any second look. A door that does not know
+	 * the word ignores it
+	 */
+	static KIND_CREDENTIAL = 'credential';
+	/**
+	 * …and by one whose host does not say it: there a listed address is refused at the second look alone. A kernel
+	 * naming neither says nothing of it
+	 */
+	static KIND_CREDENTIAL_UNKNOWN = 'credential-unknown';
 	/**
 	 * named by a kernel whose host tells which signed-in callers run the site (staffTold()): the door serves it a rule for
 	 * everybody but staff as it stands (`lacks:staff`), a member judged as a visitor is; any other kernel is served that
@@ -7301,6 +7391,8 @@ static DOOR = '/api/v1/shield';
 	#callerTold = null;
 	/** whether the host tells it at a request's second look alone (callerTold()) */
 	#callerLater = false;
+	/** whether a second-look host says at the first look what a request carries to sign in by (callerTold()) */
+	#callerCredential = false;
 	/** whether the host tells which signed-in callers run the site (staffTold()) */
 	#staffTold = false;
 	/** what the host's setup keeps from the kernel, seen so far (hostSaid()) */
@@ -7366,12 +7458,16 @@ static DOOR = '/api/v1/shield';
 	 * threat section to observe; null (or anything but a boolean) names
 	 * nothing (a kernel driven directly). `later` says that a host that
 	 * tells does so at a request's second look alone, and the pull names
-	 * KIND_CALLER_LATER behind KIND_CALLER. A host adapter sets it when it
-	 * is built
+	 * KIND_CALLER_LATER behind KIND_CALLER; `credential` that such a host
+	 * says at the first look whether a request carries anything to sign in
+	 * by, and the pull names KIND_CREDENTIAL behind that,
+	 * KIND_CREDENTIAL_UNKNOWN where it does not. A host adapter sets it when
+	 * it is built
 	 */
-	callerTold(told, later = false) {
+	callerTold(told, later = false, credential = false) {
 		this.#callerTold = typeof told === 'boolean' ? told : null;
 		this.#callerLater = told === true && later === true;
+		this.#callerCredential = credential === true;
 		
 		return this;
 	}
@@ -7423,8 +7519,9 @@ static DOOR = '/api/v1/shield';
 	}
 	
 	/**
-	 * what the pull names in X-Shield-Kinds: KINDS, the caller word when the host said one (callerTold()), KIND_CALLER_LATER
-	 * behind it where the host tells at a second look alone, and KIND_STAFF where it tells its staff (staffTold())
+	 * what the pull names in X-Shield-Kinds: KINDS, the caller word when the host said one (callerTold()),
+	 * KIND_CALLER_LATER behind it where the host tells at a second look alone, with KIND_CREDENTIAL or
+	 * KIND_CREDENTIAL_UNKNOWN, and KIND_STAFF where it tells its staff (staffTold())
 	 */
 	kinds() {
 		const staff = this.#staffTold ? `,${Kernel.KIND_STAFF}` : '';
@@ -7432,7 +7529,9 @@ static DOOR = '/api/v1/shield';
 			return Kernel.KINDS + staff;
 		}
 		
-		const later = this.#callerLater ? `,${Kernel.KIND_CALLER_LATER}` : '';
+		// a second-look host names one of the pair: a pull without it comes from a kernel that knows neither word
+		const credential = this.#callerCredential ? Kernel.KIND_CREDENTIAL : Kernel.KIND_CREDENTIAL_UNKNOWN;
+		const later = this.#callerLater ? `,${Kernel.KIND_CALLER_LATER},${credential}` : '';
 		
 		return Kernel.KINDS + ',' + (this.#callerTold ? Kernel.KIND_CALLER : Kernel.KIND_CALLER_UNKNOWN) + later + staff;
 	}
@@ -9954,7 +10053,10 @@ static DOOR = '/api/v1/shield';
 		return request;
 	}
 	
-	/** the uncapped per-rule counter for this minute, of the verdict's rule and of every rule beside it */
+	/**
+	 * the uncapped per-rule counter for this minute, of the verdict's rule and of every rule beside it; a listed address
+	 * a person blocked is counted under its block's number too (Ruleset.THREAT_ID_MIN), with the same outcome
+	 */
 	count(verdict, now = Math.floor(Date.now() / 1000)) {
 		if (verdict.isPass() || verdict.rule === null) {
 			return;
@@ -9963,6 +10065,9 @@ static DOOR = '/api/v1/shield';
 			const minute = Math.floor(now / 60);
 			for (const one of [verdict, ...verdict.also]) {
 				this.storeTier.hit(minute, one.rule.id, one.outcome);
+				if (one.rule.kind === Ruleset.KIND_THREAT && one.rule.block !== undefined) {
+					this.storeTier.hit(minute, one.rule.block, one.outcome);
+				}
 			}
 		} catch {
 			// counting is best-effort
@@ -10173,8 +10278,8 @@ static DOOR = '/api/v1/shield';
 			return Kernel.PULL_LOCKED;
 		}
 		if (ruleset.dropped.length > 0) {
-			this.#log(`pull kept ${ruleset.rules.length} rules and left out rule ${ruleset.dropped.slice(0, Ruleset.DROPPED_MAX).join(', ')}: past the ${Ruleset.RULES_MAX} match and rate rules or `
-				+ `${Ruleset.VPATCHES_MAX} vpatches a kernel keeps, or refused by its own checks`);
+			this.#log(`pull kept ${ruleset.rules.length} rules and left out rule ${ruleset.dropped.slice(0, Ruleset.DROPPED_MAX).join(', ')}: past the ${Ruleset.RULES_MAX} match and rate rules, `
+				+ `the ${Ruleset.ADDRESS_RULES_MAX} rules on one address or the ${Ruleset.VPATCHES_MAX} vpatches a kernel keeps, or refused by its own checks`);
 		}
 		if (ruleset.usable === false) {
 			this.#log(`pull refused: contract ${JSON.stringify(payload.contract ?? null)} dialect ${JSON.stringify(payload.dialect ?? null)}`);
@@ -10341,17 +10446,23 @@ static DOOR = '/api/v1/shield';
 	
 	/**
 	 * the threat section's word: the pseudo-rule (id THREAT_RULE, the section's mode) for a listed address not signed in
-	 * and on no way to sign in (#signsIn()); null otherwise
+	 * and on no way to sign in (#signsIn()), with `block`, the number of a person's block of that address, where the
+	 * section names one; null otherwise
 	 */
 	static #threatened(ruleset, facts) {
 		const threats = ruleset.threats;
 		// a caller the host cannot tell, with none it stands as, is not known to be signed in
 		const caller = facts.known();
-		if (!threats || (caller.authed && caller.callerKnown) || threats.addresses?.[Ruleset.canonical(facts.ip)] === undefined) {
+		const address = Ruleset.canonical(facts.ip);
+		if (!threats || (caller.authed && caller.callerKnown) || threats.addresses?.[address] === undefined) {
 			return null;
 		}
+		if (Kernel.signsIn(threats, facts)) {
+			return null;
+		}
+		const block = threats.ids?.[address];
 		
-		return Kernel.signsIn(threats, facts) ? null : {id: Ruleset.THREAT_RULE, kind: Ruleset.KIND_THREAT, mode: String(threats.mode)};
+		return {id: Ruleset.THREAT_RULE, kind: Ruleset.KIND_THREAT, mode: String(threats.mode), ...(block === undefined ? {} : {block})};
 	}
 	
 	/**
@@ -14505,6 +14616,7 @@ export function expressShieldLater(options = {}) {
  * refuses what a visitor is refused, a listed address included, though no second look comes (a route that answers
  * 401 asks for none); any other answer, and a throw, leave the caller to the second look. It must answer true for
  * every way a caller of this app can be signed in: a request it wrongly calls bare is refused where a visitor's is.
+ * The pull names whether it was given (Kernel's callerTold()), so codesafe says what a listed address meets here.
  * `roles` names the roles that carry an administrator's rights in this app, and `staff`, a function of ctx, says
  * whether the signed-in user is one of the people who run it (Facts' roles and staff): with `staff` the pull names it
  * (Kernel's staffTold())
@@ -14512,9 +14624,10 @@ export function expressShieldLater(options = {}) {
 export function koaShield(kernel, {consent, authed = null, session = null, user = null, ip = null, can = null, nonce = null, options = {},
 	caseless = true, folder = '', later = false, roles = null, staff = null, credential = null} = {}) {
 	// the pull says whether this host tells who is signed in: without `authed` codesafe serves the threat addresses to count only;
-	// a host that judges a request twice tells it at the second look
+	// a host that judges a request twice tells it at the second look, and says whether it was given
+	// `credential`, which is read only there
 	const tells = later === true || typeof authed === 'function';
-	kernel?.callerTold?.(tells, later === true && typeof authed !== 'function');
+	kernel?.callerTold?.(tells, later === true && typeof authed !== 'function', typeof credential === 'function');
 	if (typeof staff === 'function') {
 		kernel?.staffTold?.(true);
 	}
@@ -14619,9 +14732,10 @@ export function koaShield(kernel, {consent, authed = null, session = null, user 
 export function expressShield(kernel, {consent, authed = null, session = null, user = null, ip = null, can = null, nonce = null, options = {},
 	caseless = true, folder = '', later = false, roles = null, staff = null, credential = null} = {}) {
 	// the pull says whether this host tells who is signed in: without `authed` codesafe serves the threat addresses to count only;
-	// a host that judges a request twice tells it at the second look
+	// a host that judges a request twice tells it at the second look, and says whether it was given
+	// `credential`, which is read only there
 	const tells = later === true || typeof authed === 'function';
-	kernel?.callerTold?.(tells, later === true && typeof authed !== 'function');
+	kernel?.callerTold?.(tells, later === true && typeof authed !== 'function', typeof credential === 'function');
 	if (typeof staff === 'function') {
 		kernel?.staffTold?.(true);
 	}

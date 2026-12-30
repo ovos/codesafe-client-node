@@ -116,8 +116,13 @@
  * for an event the app knows matters — codesafe never lowers a kind below
  * its default. The kind must come from the closed vocabulary (auth_failure,
  * auth_success, csrf_reject, permission_denied, rate_limited,
- * validation_refused, privileged_action — anything else is a silent no-op,
- * codesafe refuses unknown kinds wholesale). auth_success is for ONE
+ * validation_refused, privileged_action, account_created, password_reset —
+ * anything else is a silent no-op, codesafe refuses unknown kinds wholesale).
+ * account_created is for a sign-up a person completed, password_reset for a
+ * reset that went through, each with the account as userId: one alone is
+ * nothing, codesafe alerts on many at once and on a sign-up from an address
+ * it knows as an offender. Never for accounts an import or an administrator
+ * creates. auth_success is for ONE
  * case: a login that succeeded after recent failures for the same account
  * or address — the credential-stuffing success. Never report every login;
  * that is volume and surveillance, not security.
@@ -129,7 +134,8 @@
  * never by a severity threshold. Its own rolling cap
  * (maxSecurityPerMinute, 60) keeps a credential-stuffing wave from turning
  * the reporter into the flood. auth_success counts against a cap of its own
- * (maxAuthSuccessPerMinute, 20), so the failed logins of such a wave cannot
+ * (maxAuthSuccessPerMinute, 20), and account_created and password_reset
+ * against one of theirs (maxAccountsPerMinute, 60), so the failed logins of such a wave cannot
  * spend the report of the login that succeeds after them; the Shield's
  * kinds count against maxShieldPerMinute (60), so a flood the Shield sees
  * cannot spend the budget the app's own refusals need:
@@ -284,6 +290,10 @@ const DEFAULTS = {
 	// own: the failed logins of such a wave spend the cap above, and the
 	// login that succeeds after them must still be reported
 	maxAuthSuccessPerMinute: 20,
+	// rolling-minute cap for reportRefusal('account_created') and
+	// ('password_reset') — a budget of their own: a class signing up at once
+	// must not spend the failed logins' cap, nor a guessing wave theirs
+	maxAccountsPerMinute: 60,
 	// rolling-minute cap for the Shield's own reports, every kind that starts
 	// with shield_ (shield.mjs) — a budget of their own, so a request flood
 	// tripping a rule cannot silence the app's own refusals above
@@ -339,6 +349,8 @@ const DEFAULTS = {
 export const SECURITY_KINDS = ['auth_failure', 'auth_success', 'csrf_reject',
 	'permission_denied', 'rate_limited', 'validation_refused',
 	'privileged_action',
+	// an account's own life: a sign-up a person completed, a password reset that went through
+	'account_created', 'password_reset',
 	// the Shield's own (shield.mjs): a request a rule matched and let through,
 	// one it refused, and a rate rule past its limit
 	'shield_observe', 'shield_block', 'shield_rate',
@@ -398,7 +410,7 @@ export async function announceRelease(release = '', options = {}) {
  * moved with every change that matters to codesafe, so PROJECTS shows which
  * copy a service runs (ovos-play vendors it)
  */
-export const CLIENT = 'node-client/2026.12.29.3';
+export const CLIENT = 'node-client/2026.12.30.2';
 
 /** the hello's rhythm: shortly after init, then daily; a refused one an hour later */
 const HELLO_FIRST_MS = 10000;
@@ -2192,6 +2204,26 @@ function scrubSecrets(text, max) {
 	}
 }
 
+/** what an account does of its own: the two kinds that count against a window of theirs */
+const ACCOUNT_KINDS = ['account_created', 'password_reset'];
+
+// rolling window for the sign-ups and completed resets, apart from allowSecurity()'s:
+// many of them at once are what codesafe alerts on, so they must not be the ones a wave of failed logins drops
+let sentAccountTimes = [];
+
+/** true while the accounts' rolling window has room; false drops the event */
+function allowAccounts() {
+	const now = Date.now();
+	while (sentAccountTimes.length > 0 && now - sentAccountTimes[0] > 60000) {
+		sentAccountTimes.shift();
+	}
+	if (sentAccountTimes.length >= config.maxAccountsPerMinute) {
+		return false;
+	}
+	sentAccountTimes.push(now);
+	return true;
+}
+
 /**
  * The kinds shield.mjs reports — counted against maxShieldPerMinute, not the app's security budget. Read off
  * SECURITY_KINDS by their prefix: a kind of the Shield's listed there is on this list too
@@ -2215,12 +2247,17 @@ function allowShield() {
 }
 
 /**
- * Whether the window a kind counts against has room: the Shield's for its kinds, auth_success's own, and the
- * app's for every other kind. A call that answers true has spent one slot of that window
+ * Whether the window a kind counts against has room: the Shield's for its kinds, auth_success's own, the one of
+ * the sign-ups and completed resets, and the app's for every other kind. A call that answers true has spent one
+ * slot of that window
  */
 function allowKind(kind) {
 	if (SHIELD_KINDS.includes(kind)) {
 		return allowShield();
+	}
+	
+	if (ACCOUNT_KINDS.includes(kind)) {
+		return allowAccounts();
 	}
 	
 	return kind === AUTH_SUCCESS ? allowAuthSuccess() : allowSecurity();
@@ -2399,6 +2436,39 @@ export function observeRequest(info) {
 }
 
 /**
+ * Count one login into the current minute's rollup counters:
+ * observeLogin(true) for one that worked, observeLogin(false) for one the app
+ * refused. Two numbers a minute and nothing else: no account, no address.
+ * codesafe reads them beside an alert on refused logins ("12 worked, 4
+ * refused in the same minutes"), which the reports cannot say: a login that
+ * works at its first try is reported nowhere. Call it once per attempt, where
+ * the app decides. Inert unless init() opted in with `rollups: true`, and for
+ * anything but true or false. Never throws.
+ */
+export function observeLogin(ok) {
+	try {
+		if (!config?.rollups || (ok !== true && ok !== false)) {
+			return;
+		}
+		const minute = Math.floor(Date.now() / 60000);
+		let counters = rollupMinutes.get(minute);
+		if (!counters) {
+			counters = new Map();
+			rollupMinutes.set(minute, counters);
+		}
+		const field = 'l:' + (ok ? 'ok' : 'failed');
+		counters.set(field, (counters.get(field) ?? 0) + 1);
+		
+		// a boundary was crossed: ship the minutes that are over, as observeRequest() does
+		if (rollupMinutes.size > 1) {
+			flushRollups();
+		}
+	} catch {
+		// counting is best-effort, never the host's problem
+	}
+}
+
+/**
  * The route counter name. A 404 answer matched nothing this app serves,
  * whatever pattern the caller passed; an absent route is a router miss;
  * anything not shaped like a pattern (or carrying a '?' or '%', the raw-URI
@@ -2559,6 +2629,9 @@ function shipRollup(minute, counters) {
 			payload.routes[field.slice(2)] = count;
 		} else if (field.startsWith('a:')) {
 			payload.authed[field.slice(2)] = count;
+		} else if (field.startsWith('l:')) {
+			// only a site that counts its logins sends the section
+			(payload.logins ??= {})[field.slice(2)] = count;
 		} else if (field.startsWith('so:')) {
 			(payload.shield_observe ??= {})[field.slice(3)] = count;
 		} else if (field.startsWith('sb:')) {

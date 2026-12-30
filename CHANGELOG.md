@@ -3,6 +3,38 @@
 Each entry names the wire string the client sends with every report (`CLIENT`, `node-client/<date>.<n>`),
 which is how a codesafe instance shows what a service runs.
 
+## 1.0.7
+
+2026-12-30. Wire string `node-client/2026.12.30.2`. The client module and `shield.mjs` change;
+`shield-wordpress.mjs` is the file of 1.0.4, byte for byte. A host's code changes nowhere unless it takes one of
+the new calls. Update the codesafe instance first, as for every version: an instance from before this one drops
+a report of a kind it does not know.
+
+- **A block set by hand in codesafe is counted by itself.** codesafe hands the kernel a number for each address
+  of a project's own block list, and the kernel counts a request it refuses from such an address under that
+  number as well, so codesafe says of each block how often it refused. Nothing of a refused request is stored
+  for it and no address leaves the service: the traffic counters carry the number. 200 numbers are kept at most.
+- **Rules on one address no longer take the places of the other rules.** The kernel keeps 200 match rules that
+  name one address beside its 25 match and rate rules. Before, such rules filled the 25 and the oldest fell
+  behind the cap: a project that blocks many single addresses with rules gets all of them back with this
+  version.
+- **codesafe is told whether the host gave `credential`.** A host that learns its caller at a route (`later`)
+  says at each pull whether it was given the `credential` option. codesafe's sentences about a blocked address
+  then say what happens on this service: refused at its first request on every path, or at the second look
+  alone. Nothing to do in the host.
+- **Logins that worked are counted beside the ones that were refused.** `observeLogin(true)` for a login that
+  worked, `observeLogin(false)` for one the app refused: two numbers a minute in the traffic counters
+  (`init({rollups: true})`), no account and no address. An alert on refused logins then says how the same
+  minutes went ("12 worked, 4 refused"), which the reports cannot say, since a login that works at its first
+  try is reported nowhere. Call it once per attempt, where the app decides.
+- **Two kinds for an account's own life.** `reportRefusal('account_created', …)` for a sign-up a person
+  completed and `reportRefusal('password_reset', …)` for a reset that went through, each with the account as
+  `userId`. One alone is nothing: codesafe alerts on many at once and on a sign-up from an address it knows as
+  an offender. Not for accounts an import or an administrator creates. They count against a budget of their
+  own (`init({maxAccountsPerMinute})`, 60), so a wave of refusals crowds no sign-up out and a wave of sign-ups
+  no refusal.
+- The README says what an app does whose sign-in form is on its home page.
+
 ## 1.0.6
 
 2026-12-29. Wire string `node-client/2026.12.29.3`. The client module and `shield.mjs` change;
