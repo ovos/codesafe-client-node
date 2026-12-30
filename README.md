@@ -119,6 +119,9 @@ The store is the file the kernel keeps the pulled rules in, so a start without c
 containers, name a path on a volume that outlives the container. A store in the container's own file system, its
 temp folder included, is gone with the container, and a container that starts while codesafe cannot be reached
 then runs without any rules, a person's blocks and the virtual patches included, until its first pull succeeds.
+Several containers may name the same path on a volume they all mount: one that starts then reads the rules
+another one pulled. They have to run as the same user, since the kernel reads only a file that its own user owns
+and nobody else can write; another user's file reads as no store.
 
 ### Who runs the app
 
