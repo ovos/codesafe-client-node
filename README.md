@@ -28,9 +28,9 @@ The same rules are judged the same way by the PHP kernel in
 
 ## Status
 
-1.0.8 is the current version; [CHANGELOG.md](CHANGELOG.md) says what each version holds. A version is released
+1.0.9 is the current version; [CHANGELOG.md](CHANGELOG.md) says what each version holds. A version is released
 as a tag of this repository and not on the npm registry: install it with
-`npm install github:ovos/codesafe-client-node#v1.0.8`.
+`npm install github:ovos/codesafe-client-node#v1.0.9`.
 
 ## Requirements
 

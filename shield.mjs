@@ -5387,9 +5387,14 @@ export class Ruleset {
 	static PASS_MAX = 100;
 	/**
 	 * The most match and rate rules a kernel keeps, and the most virtual
-	 * patches — the door's own caps per project (kept())
+	 * patches — the door's own caps per project (kept()). A match or rate
+	 * rule costs a request about a microsecond here, so 100 stay near a tenth
+	 * of a millisecond. A pull names the number (RULES_WORD in Kernel.KINDS);
+	 * a door serves a kernel that names none 25
 	 */
-	static RULES_MAX = 25;
+	static RULES_MAX = 100;
+	/** what the number follows in a pull's kinds: `rules-100` */
+	static RULES_WORD = 'rules-';
 	static VPATCHES_MAX = 100;
 	/**
 	 * the most match rules on one address (isAddress()) a kernel keeps beside them: each costs one comparison a
@@ -7256,9 +7261,11 @@ static DOOR = '/api/v1/shield';
 	 * observe never ends judgement; trial: it reads a machine block's `trial` and the payload's `sign_in`; inside: it
 	 * reads the tests `inside` and `cloud_metadata`; json-values: it reads the target of that name; address-rules: it
 	 * keeps Ruleset.ADDRESS_RULES_MAX match rules on one address beside its match and rate rules; threat-ids: it counts
-	 * a request from an address a person blocked under the block's number too
+	 * a request from an address a person blocked under the block's number too; rules-N: it keeps N match and rate
+	 * rules (Ruleset.RULES_MAX), and a door sends it no more
 	 */
-	static KINDS = 'match,rate,threat,vpatch,mode-block,observe-all,trial,limits,hold,inside,json-values,address-rules,threat-ids';
+	static KINDS = 'match,rate,threat,vpatch,mode-block,observe-all,trial,limits,hold,inside,json-values,address-rules,threat-ids,'
+		+ Ruleset.RULES_WORD + Ruleset.RULES_MAX;
 	/**
 	 * the Sec-Fetch-Site of a request a page of this site sent: the only one a refusal keeps an offer for (#offered()).
 	 * Never `none` — a link opened from a mail app or typed — and never a request without the header

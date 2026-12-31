@@ -3,6 +3,19 @@
 Each entry names the wire string the client sends with every report (`CLIENT`, `node-client/<date>.<n>`),
 which is how a codesafe instance shows what a service runs.
 
+## 1.0.9
+
+2026-12-31. Wire string `node-client/2026.12.31.1`. `shield.mjs` changes; the client module changes in that string
+alone, and `shield-wordpress.mjs` is the file of 1.0.4, byte for byte. A host's code changes nowhere. Update the
+codesafe instance first, as for every version: an instance from before this one goes on sending 25 rules.
+
+- **A service keeps 100 match and rate rules, where it kept 25.** With each pull the kernel says how many it keeps
+  (`rules-100` in `X-Shield-Kinds`), and codesafe sends it that many, the newest first. It keeps no more than that
+  whatever it is sent. An older version is sent 25 as before, so services can be updated one by one, in any order;
+  until all of a project's services are, codesafe says which rules only some of them have.
+- A rule costs a request about a microsecond, so 100 rules stay near a tenth of a millisecond. Virtual patches and
+  rules on one address have places of their own, as before.
+
 ## 1.0.8
 
 2026-12-31. Wire string `node-client/2026.12.30.3`. The client module changes; `shield.mjs` is the file of 1.0.7
