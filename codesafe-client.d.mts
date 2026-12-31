@@ -39,7 +39,8 @@ export type Feature =
 
 /**
  * What a report carries beside its message. The named keys become searchable fields in codesafe,
- * every other key stays in the report's extra data. A key named like a secret is redacted.
+ * every other key stays in the report's extra data; `server` there is the server the report is from, the
+ * machine's host name unless it is given. A key named like a secret is redacted.
  */
 export type ReportExtra = {
 	host?: string | null;

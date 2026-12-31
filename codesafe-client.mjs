@@ -410,7 +410,7 @@ export async function announceRelease(release = '', options = {}) {
  * moved with every change that matters to codesafe, so PROJECTS shows which
  * copy a service runs (ovos-play vendors it)
  */
-export const CLIENT = 'node-client/2026.12.30.2';
+export const CLIENT = 'node-client/2026.12.30.3';
 
 /** the hello's rhythm: shortly after init, then daily; a refused one an hour later */
 const HELLO_FIRST_MS = 10000;
@@ -2588,7 +2588,9 @@ function shipRollup(minute, counters) {
 	const payload = {
 		v: 1,
 		type: 'rollup',
-		host: hostname().replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 64),
+		// what sent it, as every report says: codesafe learns which client a server runs
+		client: CLIENT,
+		host: machine(),
 		// pid + ms epoch in base36: a recycled pid after a restart is still
 		// a NEW identity, so codesafe's dedup set for the old process can
 		// never answer for this one's fresh seq counter
@@ -2707,7 +2709,9 @@ function buildContext(extra) {
 	
 	// reserved keys become indexed context fields, the rest stays extra;
 	// urls and request bags may arrive unscrubbed from the caller
-	const merged = {...diagnostics(), ...contextExtra, ...extra};
+	// `server` is the machine under the name its rollups come under: codesafe tells by it on which
+	// of the project's servers an error is; a name the application gives itself stays
+	const merged = {server: machine(), ...diagnostics(), ...contextExtra, ...extra};
 	// read as observeRequest() reads it, so '404' names the route as 404 does,
 	// and before the loop below moves the status out of the bag
 	// a Symbol or a null-prototype object makes Number() throw
@@ -3169,6 +3173,11 @@ function fitBody(body) {
 	}
 	
 	return body.slice(0, BODY_STRUCTURE_MAX);
+}
+
+/** the machine's name as codesafe keeps a server's: its rollups come under it, and every report names it */
+function machine() {
+	return hostname().replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 64);
 }
 
 /** process snapshot sent with every report */

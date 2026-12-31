@@ -28,9 +28,9 @@ The same rules are judged the same way by the PHP kernel in
 
 ## Status
 
-1.0.7 is the current version; [CHANGELOG.md](CHANGELOG.md) says what each version holds. A version is released
+1.0.8 is the current version; [CHANGELOG.md](CHANGELOG.md) says what each version holds. A version is released
 as a tag of this repository and not on the npm registry: install it with
-`npm install github:ovos/codesafe-client-node#v1.0.7`.
+`npm install github:ovos/codesafe-client-node#v1.0.8`.
 
 ## Requirements
 
@@ -271,6 +271,8 @@ const codesafe = require('@ovos-media/codesafe-client') as typeof import('@ovos-
   `init({inventory: false})` turns it off.
 - The report of an event loop that stood still lists the open requests by method and path without the query, and
   a GraphQL call's operation name. `init({stallMs: 0})` turns the watch off.
+- Every report and every minute's traffic counters name this client's version and the server they come from, by
+  the machine's host name. A report names the `server` the app gives in its own `context` or call instead.
 - Reports are capped per minute, so an error storm or a scan cannot flood the instance.
 
 ## Development

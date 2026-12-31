@@ -3,6 +3,23 @@
 Each entry names the wire string the client sends with every report (`CLIENT`, `node-client/<date>.<n>`),
 which is how a codesafe instance shows what a service runs.
 
+## 1.0.8
+
+2026-12-31. Wire string `node-client/2026.12.30.3`. The client module changes; `shield.mjs` is the file of 1.0.7
+and `shield-wordpress.mjs` the file of 1.0.4, byte for byte. A host's code changes nowhere. Update the codesafe
+instance first, as for every version; an instance from before this one ignores what is new here.
+
+- **An error on every server at once can be told as one.** Every report names the server it comes from: `server`
+  in its extra data, the machine's host name as its traffic counters give it (anything outside `[A-Za-z0-9._-]`
+  is a dash, 64 characters). codesafe says a new error that every server of one kind reports within two minutes
+  in one message, and can tell so only of reports that name their server. In a container the host name is the
+  container's. A `server` the app gives in `init({context})` or with the call stays.
+- **The traffic counters say which client sent them** (`client`, the wire string), so codesafe knows what a
+  server runs before its first error, and does not wait for a server of another kind. It needs
+  `init({rollups: true})`, as the counters do.
+- The declarations say what `server` in a report's extra data is, and the README says under "What leaves the process"
+  that the host name does.
+
 ## 1.0.7
 
 2026-12-30. Wire string `node-client/2026.12.30.2`. The client module and `shield.mjs` change;
