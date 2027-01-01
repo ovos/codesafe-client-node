@@ -7,7 +7,7 @@ import * as codesafe from '@ovos-media/codesafe-client';
 import type {InitOptions, ReportExtra, RequestContext, SecurityKind} from '@ovos-media/codesafe-client';
 import {
 	Armed, Consent, Facts, Kernel, Store, Verdict,
-	armedNow, expressShield, expressShieldLater, koaShield, koaShieldLater, shieldAgain,
+	armedNow, expressShield, expressShieldLater, koaShield, koaShieldLater, shieldAgain, socketShield,
 } from '@ovos-media/codesafe-client/shield';
 import type {KernelOptions, Offer, PullResult, ShieldKind, ShieldOptions, ShieldReport} from '@ovos-media/codesafe-client/shield';
 import {Wordpress, wordpress} from '@ovos-media/codesafe-client/shield-wordpress';
@@ -124,6 +124,21 @@ const ran = shieldAgain(ctx, null, () => 1);
 const refusedAgain = shieldAgain(ctx, {authed: true});
 same<typeof ran, number | undefined | Promise<number | undefined>>(true);
 same<typeof refusedAgain, boolean | Promise<boolean>>(true);
+
+// WebSocket connections, and what the process holds
+const sockets = socketShield(kernel, {
+	consent,
+	path: '/graphql',
+	ip: (req: Request) => req.headers['x-real-ip'] as string | undefined,
+	close: (req) => req.socket.destroy(),
+});
+const refusedSocket: boolean = sockets.upgrade({}) || sockets.caller({}, {authed: true, user: 7}) || sockets.message({}, {query: '{a}'});
+const holds = kernel.standing();
+same<typeof holds.state, 'held' | 'blocking-only' | 'none' | 'unreadable'>(true);
+const quiet: boolean = refusedSocket || holds.state === Kernel.HOLDS_NONE || holds.rules + holds.pulled_at === 0;
+same<typeof quiet, boolean>(true);
+const machine: string = Kernel.serverName();
+same<typeof machine, string>(true);
 
 // the kernel's hits in the client's rollups, and codesafe's word of a new ruleset
 codesafe.init({

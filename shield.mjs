@@ -167,6 +167,7 @@ import {AsyncLocalStorage} from 'node:async_hooks';
 import {createHash, createHmac, randomBytes, timingSafeEqual} from 'node:crypto';
 import diagnostics from 'node:diagnostics_channel';
 import {connect as connectClear, isIP, isIPv4, isIPv6} from 'node:net';
+import {hostname} from 'node:os';
 import {connect as connectTls} from 'node:tls';
 import {createContext, runInContext} from 'node:vm';
 
@@ -7347,6 +7348,13 @@ static DOOR = '/api/v1/shield';
 	 * was seen: codesafe says so on the site's rules
 	 */
 	static HEADER_HOST = 'X-Shield-Host';
+	/** what standing() says of the rules a kernel holds */
+	static HOLDS = 'held';
+	static HOLDS_BLOCKING = 'blocking-only';
+	static HOLDS_NONE = 'none';
+	static HOLDS_UNREADABLE = 'unreadable';
+	/** the machine that pulls (serverName()), so codesafe can say which of a project's services still asks */
+	static HEADER_SERVER = 'X-Shield-Server';
 	/** a request sent a body and the host handed the kernel none of it: the shield runs before the body parser */
 	static HOST_BODY_NOT_HANDED = 'body-not-handed';
 	/** the words X-Shield-Host names, each with what the host's log is told once */
@@ -8499,6 +8507,48 @@ static DOOR = '/api/v1/shield';
 		}
 		
 		return this.#ruleset;
+	}
+	
+	/** the machine's name as its rollups send it: 64 characters at most, a foreign one as `-`; '' for none */
+	static serverName(name = null) {
+		try {
+			return (name ?? hostname()).replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 64);
+		} catch {
+			return '';
+		}
+	}
+	
+	/**
+	 * Whether this kernel holds rules, and since when, for a host that asks: its health check, its own watch. `state` is
+	 * HOLDS; HOLDS_BLOCKING past the ceiling, when only what blocks still holds; HOLDS_NONE before the first pull and
+	 * without a store, HOLDS_UNREADABLE for a refused record, a refused key or a contract this kernel does not know:
+	 * under these two every request passes. `rules` are the ones judged by now, `blocking` how many of them block,
+	 * `addresses` the listed ones, `pulled_at` the second codesafe last confirmed the ruleset, 0 for never. Read as a
+	 * request reads it, no pull is asked for; the host's switches are its own to add. Never throws
+	 */
+	standing(now = Math.floor(Date.now() / 1000)) {
+		const none = {state: Kernel.HOLDS_NONE, rules: 0, blocking: 0, addresses: 0, pulled_at: 0};
+		try {
+			const ruleset = this.ruleset();
+			if (ruleset === null) {
+				return none;
+			}
+			if (ruleset.usable === false) {
+				return {...none, state: Kernel.HOLDS_UNREADABLE};
+			}
+			const stale = ruleset.isStale(now, this.ceiling);
+			const judged = stale ? ruleset.current(now).pastCeiling(now) : ruleset.current(now);
+			
+			return {
+				state: stale ? Kernel.HOLDS_BLOCKING : Kernel.HOLDS,
+				rules: judged.rules.length,
+				blocking: judged.rules.filter((rule) => Ruleset.blocks(rule.mode)).length,
+				addresses: Object.keys(judged.threats?.addresses ?? {}).length,
+				pulled_at: ruleset.fetchedAt,
+			};
+		} catch {
+			return none;
+		}
 	}
 	
 	/**
@@ -10233,6 +10283,10 @@ static DOOR = '/api/v1/shield';
 		// what the host's setup keeps from the kernel, so codesafe says so on the site
 		if (this.#hostWords.size > 0) {
 			headers[Kernel.HEADER_HOST] = [...this.#hostWords].join(',');
+		}
+		const server = Kernel.serverName();
+		if (server !== '') {
+			headers[Kernel.HEADER_SERVER] = server;
 		}
 		// conditional: the door answers 304 while the ruleset is the one this digest names
 		if (current !== null && current.digest !== '') {
@@ -14728,6 +14782,52 @@ export function koaShield(kernel, {consent, authed = null, session = null, user 
 }
 
 /**
+ * A node:http request as the kernel reads it: Express's, connect's and a plain server's, or what a socket's message
+ * stands for (socketShield()). `own` holds the adapter's options (its reading of the address, who the caller is, the
+ * administrators' roles as `named`), `told` what the app said at a second look, `later` whether it is judged twice
+ */
+const nodeFacts = (kernel, req, own, told, later) => {
+	const files = req.files ?? (req.file ? {[req.file.fieldname ?? 'file']: req.file} : {});
+	const contentType = req.headers?.['content-type'] ?? '';
+	// the body as sent: a rawBody the host kept, or a text or raw body express.text() and express.raw() left as it came
+	const raw = () => keptBody(req.rawBody) ?? keptBody(req.body);
+	// the query and the form as the app reads them, where a module says it parses them its own way
+	const input = requestInput(kernel.platforms, req.originalUrl ?? req.url, contentType, req.body ?? null, raw, req.method);
+	const parsed = req.body ?? null;
+	const bags = requestBags(contentType, parsed, req.cookies ?? null, req.headers?.cookie ?? '', files, kernel.platforms);
+	const kept = req.rawBody ? () => req.rawBody : null;
+	const socket = req.socket?.remoteAddress ?? '';
+	
+	return new Facts({
+		method: req.method,
+		uri: req.originalUrl ?? req.url,
+		// Express parses the query itself; connect and plain node:http have none, so the URI's, every value of a repeated name
+		// kept; no authority holds a `?`, so an absolute-form target's query is read as an origin form's
+		query: input?.query ?? req.query ?? repeatedQuery(Facts.rawQuery(String(req.url ?? '/'))),
+		queryCut: input?.queryCut ?? false,
+		headers: req.headers ?? {},
+		...bags,
+		// a module's form is parsed when first read, never for a request no rule reads it of
+		...(input?.form ? {form: input.form} : {}),
+		fields: input?.fields ?? null,
+		// the uploads' contents, read once a file-content condition asks
+		...uploadReading(files),
+		// read in the words the kernel kept its rules in, with what its modules read of the host
+		platforms: kernel.platforms,
+		options: own.options ?? {},
+		caseless: own.caseless !== false,
+		ua: req.headers?.['user-agent'] ?? '',
+		// a host's own reading that throws or names no address: the socket's address
+		ip: own.ip ? addressOr(() => own.ip(req), socket) : socket,
+		...toldCaller(req, own, told, later),
+		roles: own.named,
+		body: input?.form ? formBody(contentType, input.form, kept) : Facts.bodyReader(contentType, parsed, kept),
+		// the body as sent, which a module parses as its app does (WordPress's XML-RPC server)
+		raw,
+	});
+};
+
+/**
  * Express / connect / node:http: the same, as (req, res, next), `options` included. `ip` defaults to the socket's
  * address, as koaShield's: req.ip honours Express's trust proxy, under which it is the left-most X-Forwarded-For a
  * visitor writes — a host behind a proxy hands its own reading. Without Express's parsed query (connect, plain
@@ -14747,55 +14847,18 @@ export function expressShield(kernel, {consent, authed = null, session = null, u
 		kernel?.staffTold?.(true);
 	}
 	// read once: every request is handed the same list
-	const named = Facts.rolesOf(roles);
+	const own = {authed, session, user, ip, can, nonce, staff, credential, options, caseless, named: Facts.rolesOf(roles)};
 	
 	return (req, res, next) => {
 		const seen = {};
 		// the request as the kernel reads it: as it came, and again with what the app told a second look (shieldAgain())
 		const build = (told = null) => {
-			const files = req.files ?? (req.file ? {[req.file.fieldname ?? 'file']: req.file} : {});
-			const contentType = req.headers?.['content-type'] ?? '';
 			// a body sent and none handed: the shield before express.json() and express.urlencoded()
 			// a first look that a second follows waits for the body with it
 			if (later !== true || told !== null) {
 				unhanded(kernel, req.headers ?? {}, req.body !== undefined || req.rawBody !== undefined);
 			}
-			// the body as sent: a rawBody the host kept, or a text or raw body express.text() and express.raw() left as it came
-			const raw = () => keptBody(req.rawBody) ?? keptBody(req.body);
-			// the query and the form as the app reads them, where a module says it parses them its own way
-			const input = requestInput(kernel.platforms, req.originalUrl ?? req.url, contentType, req.body ?? null, raw, req.method);
-			const parsed = req.body ?? null;
-			const bags = requestBags(contentType, parsed, req.cookies ?? null, req.headers?.cookie ?? '', files, kernel.platforms);
-			const kept = req.rawBody ? () => req.rawBody : null;
-			const socket = req.socket?.remoteAddress ?? '';
-			
-			return new Facts({
-				method: req.method,
-				uri: req.originalUrl ?? req.url,
-				// Express parses the query itself; connect and plain node:http have none, so the URI's, every value of a repeated name
-				// kept; no authority holds a `?`, so an absolute-form target's query is read as an origin form's
-				query: input?.query ?? req.query ?? repeatedQuery(Facts.rawQuery(String(req.url ?? '/'))),
-				queryCut: input?.queryCut ?? false,
-				headers: req.headers ?? {},
-				...bags,
-				// a module's form is parsed when first read, never for a request no rule reads it of
-				...(input?.form ? {form: input.form} : {}),
-				fields: input?.fields ?? null,
-				// the uploads' contents, read once a file-content condition asks
-				...uploadReading(files),
-				// read in the words the kernel kept its rules in, with what its modules read of the host
-				platforms: kernel.platforms,
-				options,
-				caseless: caseless !== false,
-				ua: req.headers?.['user-agent'] ?? '',
-				// a host's own reading that throws or names no address: the socket's address
-				ip: ip ? addressOr(() => ip(req), socket) : socket,
-				...toldCaller(req, {authed, session, user, can, nonce, staff, credential}, told, later === true),
-				roles: named,
-				body: input?.form ? formBody(contentType, input.form, kept) : Facts.bodyReader(contentType, parsed, kept),
-				// the body as sent, which a module parses as its app does (WordPress's XML-RPC server)
-				raw,
-			});
+			return nodeFacts(kernel, req, own, told, later === true);
 		};
 		const traceparent = asked(() => req.headers?.traceparent, '');
 		const verdict = verdictOf(kernel, consent, req, build, res, traceparent, seen, later !== true);
@@ -14839,6 +14902,255 @@ export function expressShield(kernel, {consent, authed = null, session = null, u
 		watched(kernel, seen, verdict, tells, res, () => next?.(), refuse, (error) => next?.(error), look?.slot ?? null);
 	};
 }
+
+/** the bytes of a refused upgrade: no response object stands behind one, so the answer is written as it goes over the wire */
+const refusedUpgrade = (refusal) => {
+	const limited = refusal.status() === 429;
+	const said = limited ? 'Too Many Requests' : 'Forbidden';
+	const head = [
+		`HTTP/1.1 ${limited ? 429 : 403} ${said}`,
+		'Connection: close',
+		'Content-Type: text/plain; charset=utf-8',
+		`Content-Length: ${said.length + 1}`,
+		'Cache-Control: no-store',
+		`X-Shield-Rule: ${Number(refusal.rule?.id ?? 0)}`,
+		...(limited ? [`Retry-After: ${Math.max(1, Number(refusal.retryAfter) || 1)}`] : []),
+	];
+	
+	return `${head.join('\r\n')}\r\n\r\n${said}\n`;
+};
+
+/** how often open connections are held against the kernel's rules, and how many are judged in one turn */
+export const SOCKET_CHECK_MS = 5000;
+const SOCKET_SLICE = 100;
+
+/** what a socket's reports read of an answer (reporting()): done, so they go at once; a status of 0 is none */
+const socketAnswer = (status) => ({statusCode: status, headersSent: true, writableFinished: true, once() {}});
+
+/** the headers of a message's request: the upgrade's, without what belongs to the handshake alone, as JSON is sent */
+const messageHeaders = (headers) => {
+	const kept = Object.entries(headers ?? {})
+		.filter(([name]) => name !== 'upgrade' && name !== 'connection' && name.startsWith('sec-websocket-') === false);
+	
+	return {...Object.fromEntries(kept), 'content-type': 'application/json'};
+};
+
+/**
+ * WebSocket connections, which no middleware sees: node hands an upgrade to the server's `upgrade` event. Beside
+ * koaShield() or expressShield() on the same kernel, with the options expressShield() takes, each a function of the
+ * upgrade's request. Three calls, each true where the Shield refuses, and never a throw — a failure of the kernel's
+ * own passes:
+ *
+ * - `upgrade(req, socket)` before the library takes the connection: judged as the GET it is. A refusal is written on
+ *   `socket` and the socket closed; without `socket` nothing is written, for a library that answers itself (ws'
+ *   verifyClient).
+ * - `caller(req, told)` once the app knows who is calling, often by the connection's first message: `told` as
+ *   shieldAgain() takes it. What depends on the caller is judged here. A later call replaces the caller.
+ * - `message(req, body)` for each operation sent over the connection, before it runs: judged as the POST with that
+ *   JSON body, parsed or as text, by the caller `caller()` named, so a virtual patch and a rate rule hold here. `path` is the address
+ *   the same operations have over HTTP, which the rules name; without it the upgrade's own. Not for a message that
+ *   carries a credential.
+ *
+ * The app closes the connection, or answers an error to the message, where a call after the upgrade says true. A
+ * connection that stays open is judged again once the kernel holds other rules (SOCKET_CHECK_MS): one they refuse is
+ * handed to `close`, a function of its upgrade's request, or its socket is destroyed.
+ *
+ * A connection has no answer to witness: it hands out no decoy, and no message is armed or held for a question
+ */
+export function socketShield(kernel, {consent, authed = null, session = null, user = null, ip = null, can = null, nonce = null, options = {},
+	caseless = true, roles = null, staff = null, credential = null, path = '', close = null} = {}) {
+	const own = {authed, session, user, ip, can, nonce, staff, credential, options, caseless, named: Facts.rolesOf(roles)};
+	// what is known of a connection, by its upgrade's request, and the requests of those that are open
+	const connections = new WeakMap();
+	const open = new Set();
+	let timer = null;
+	let checking = false;
+	const digest = () => asked(() => kernel.ruleset()?.digest, null) ?? null;
+	const refuses = (verdict) => verdict?.isBlock?.() === true;
+	// `work` with what it reports sent now, under one trace id
+	const said = (facts, trace, status, work) => {
+		try {
+			reporting(kernel, facts, socketAnswer(status), () => trace, work);
+		} catch {
+			// counting and reporting are best-effort
+		}
+	};
+	const kept = (req) => {
+		let one = connections.get(req) ?? null;
+		if (one === null) {
+			one = {
+				trace: traceOf(asked(() => req.headers?.traceparent, '')) ?? randomBytes(16).toString('hex'),
+				// read while the socket is open: a closed one has no address
+				peer: req.socket?.remoteAddress ?? '',
+				told: null, verdict: null, seen: {}, settled: false, wait: null, digest: null,
+			};
+			connections.set(req, one);
+			stays(req, one);
+		}
+		
+		return one;
+	};
+	// the verdict that stands, counted and reported once
+	const settle = (one, status = 0) => {
+		clearTimeout(one.wait);
+		if (one.settled || one.verdict === null || one.seen.facts === undefined) {
+			return;
+		}
+		one.settled = true;
+		said(one.seen.facts, one.trace, status, () => kernel.settle(one.verdict, one.seen.facts, one.seen.consent));
+	};
+	// a connection from its first call to its socket's close
+	const stays = (req, one) => {
+		if (typeof req.socket?.once !== 'function' || req.socket.destroyed === true) {
+			return;
+		}
+		open.add(req);
+		req.socket.once('close', () => {
+			open.delete(req);
+			settle(one);
+			if (open.size === 0) {
+				clearInterval(timer);
+				timer = null;
+			}
+		});
+		timer ??= setInterval(check, SOCKET_CHECK_MS);
+		timer.unref?.();
+	};
+	// the connection judged again behind `first`, by what is known of its caller now; what this verdict holds beyond a
+	// first one that was counted already is told too
+	const again = (req, one, first) => {
+		const seen = {};
+		const judging = {
+			judge: (facts, decided) => (first === null ? kernel.judge(facts, decided) : kernel.rejudge(first, facts, decided)),
+			unreadable: (decided) => kernel.unreadable?.(decided) ?? null,
+		};
+		one.digest = digest();
+		const verdict = verdictOf(judging, consent, req, () => nodeFacts(kernel, addressed(req, one), own, one.told, true), null, '', seen, false);
+		if (verdict === null || seen.facts === undefined) {
+			return refuses(verdict);
+		}
+		one.verdict = verdict;
+		one.seen = seen;
+		const more = one.settled ? beyond(first ?? Verdict.pass(''), verdict) : null;
+		if (more !== null) {
+			said(seen.facts, one.trace, 0, () => {
+				kernel.count(more);
+				kernel.report(more, seen.facts);
+			});
+		}
+		settle(one);
+		
+		return refuses(verdict);
+	};
+	// the open connections under the rules the kernel holds now, SOCKET_SLICE of them before other work has its turn
+	const check = async () => {
+		if (checking) {
+			return;
+		}
+		checking = true;
+		try {
+			const now = digest();
+			let judged = 0;
+			for (const req of [...open]) {
+				const one = connections.get(req);
+				if (one.digest === now || open.has(req) === false) {
+					continue;
+				}
+				if (++judged % SOCKET_SLICE === 0) {
+					await new Promise((resolve) => setImmediate(resolve));
+				}
+				// no new request: a rate rule counts none
+				const first = one.verdict === null ? null : one.verdict.with(one.verdict.also, true);
+				if (again(req, one, first)) {
+					open.delete(req);
+					if (typeof close === 'function') {
+						asked(() => close(req), null);
+					} else {
+						req.socket.destroy();
+					}
+				}
+			}
+		} catch {
+			// the next check asks again
+		} finally {
+			checking = false;
+		}
+	};
+	
+	return {
+		upgrade(req, socket = null) {
+			try {
+				const one = kept(req);
+				one.digest = digest();
+				one.verdict = verdictOf(kernel, consent, req, () => nodeFacts(kernel, req, own, null, true), null, '', one.seen, false);
+				if (refuses(one.verdict) === false) {
+					// the caller is named within moments, or never: a connection may stay open for hours
+					one.wait = setTimeout(() => settle(one), LOOK_WAIT_MS);
+					one.wait.unref?.();
+					
+					return false;
+				}
+				open.delete(req);
+				settle(one, one.verdict.status());
+				if (socket !== null) {
+					// node took its own listeners off an upgraded socket: a reset with none left ends the process
+					socket.on('error', () => {});
+					socket.once('finish', () => socket.destroy());
+					socket.end(refusedUpgrade(one.verdict));
+				}
+				
+				return true;
+			} catch {
+				return false;
+			}
+		},
+		caller(req, told = {}) {
+			try {
+				const one = kept(req);
+				one.told = told !== null && typeof told === 'object' ? told : {};
+				if (typeof one.told.staff === 'boolean') {
+					kernel.staffTold?.(true);
+				}
+				
+				return again(req, one, one.verdict);
+			} catch {
+				return false;
+			}
+		},
+		message(req, body) {
+			try {
+				const one = kept(req);
+				const address = path === '' ? {} : {url: path, originalUrl: path};
+				const sent = {
+					...addressed(req, one),
+					...address,
+					method: 'POST',
+					headers: messageHeaders(req.headers),
+					body,
+				};
+				const seen = {};
+				const verdict = verdictOf(kernel, consent, req, () => nodeFacts(kernel, sent, own, one.told, true), null, '', seen, false);
+				if (verdict !== null && seen.facts !== undefined) {
+					said(seen.facts, randomBytes(16).toString('hex'), 0, () => kernel.settle(verdict, seen.facts, seen.consent));
+				}
+				
+				return refuses(verdict);
+			} catch {
+				return false;
+			}
+		},
+	};
+}
+
+/** the upgrade's request with the address its connection came from, which a closed socket no longer names */
+const addressed = (req, one) => ({
+	method: req.method,
+	url: req.url,
+	originalUrl: req.originalUrl,
+	headers: req.headers,
+	cookies: req.cookies,
+	socket: {remoteAddress: one.peer},
+});
 
 /**
  * A GraphQL document, read as far as a mark needs one (Kernel.markOf()): whether a value is a document whose

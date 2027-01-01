@@ -290,10 +290,20 @@ test('the kernel: the middlewares take the declared options', () => {
 	const whole = sorted([...keysOf(declared, 'ShieldOptions'), ...caller]);
 	assert.deepEqual(whole, sorted(taken(module.koaShield.toString(), 1)));
 	assert.deepEqual(whole, sorted(taken(module.expressShield.toString(), 1)));
+	const sockets = [...whole.filter((name) => name !== 'later' && name !== 'folder'), ...keysOf(declared, 'SocketOptions')];
+	assert.deepEqual(sorted(sockets), sorted(taken(module.socketShield.toString(), 1)));
 	// what the later middlewares ask, and what a second look is told
 	assert.deepEqual(sorted(caller), sorted(taken(from(source, 'const toldBy = '), 1)));
 	const told = from(source, 'const toldCaller = ').split('\n};\n')[0];
 	assert.deepEqual(sorted(keysOf(declared, 'CallerTold')), sorted(readOf(told, 'told')));
+});
+
+test('the kernel: what it says of its rules and of a connection is declared', () => {
+	const {module, declared} = shield;
+	const kernel = new module.Kernel({url: 'https://codesafe.test', key: 'k', store: new module.Store()});
+	assert.deepEqual(sorted(Object.keys(kernel.standing())), sorted(keysOf(declared, 'RulesHeld')));
+	const calls = module.socketShield(kernel, {consent: new module.Consent()});
+	assert.deepEqual(sorted(Object.keys(calls)), sorted(keysOf(declared, 'SocketShield')));
 });
 
 test('the kernel: its unions are its constants', () => {

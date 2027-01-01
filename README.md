@@ -28,9 +28,9 @@ The same rules are judged the same way by the PHP kernel in
 
 ## Status
 
-1.0.9 is the current version; [CHANGELOG.md](CHANGELOG.md) says what each version holds. A version is released
+1.0.10 is the current version; [CHANGELOG.md](CHANGELOG.md) says what each version holds. A version is released
 as a tag of this repository and not on the npm registry: install it with
-`npm install github:ovos/codesafe-client-node#v1.0.9`.
+`npm install github:ovos/codesafe-client-node#v1.0.10`.
 
 ## Requirements
 
@@ -187,6 +187,52 @@ An app whose sign-in form is on its home page cannot name `/` among the project'
 refuses that one. Let `credential` answer `true` for the path `/` alone: that leaves the page to the second look,
 as without the option, and a page that asks for none is only watched.
 
+### WebSocket connections
+
+A WebSocket passes no middleware: Node hands its upgrade to the server's `upgrade` event. `socketShield()`, on
+the same kernel, judges it there, again once the app knows who is calling, and each operation sent over it. With
+`graphql-ws` on `ws`:
+
+```js
+const open = new WeakMap();
+const sockets = socketShield(kernel, {
+	consent,
+	path: '/graphql',
+	ip: (req) => clientAddress(req),
+	close: (req) => open.get(req)?.close(4403, 'Forbidden'),
+});
+const wss = new WebSocketServer({server, verifyClient: ({req}) => sockets.upgrade(req) === false});
+wss.on('connection', (socket, req) => open.set(req, socket));
+useServer({
+	schema,
+	onConnect: async (ctx) => {
+		const user = await userOf(ctx);
+		return sockets.caller(ctx.extra.request, {authed: user !== null, user: user?.id}) === false;
+	},
+	onSubscribe: (ctx, id, payload) => (sockets.message(ctx.extra.request, payload)
+		? [new GraphQLError('Forbidden')] : undefined),
+}, wss);
+```
+
+Each call answers `true` where the Shield refuses, and none throws. `path` is the address the same operations
+have over HTTP, so the rules that name it hold here too. Until `caller()` a listed address is let in, so an app
+that never calls it protects less. The message that carries a token is not one to hand to `message()`. An open
+connection is judged again within five seconds when the rules change, and one they refuse is handed to `close`.
+
+### Whether the process holds rules
+
+A Shield without rules lets every request through and says nothing. `kernel.standing()` says what this process
+holds, without a pull and without the network:
+
+```js
+kernel.standing();
+// {state: 'held', rules: 12, blocking: 9, addresses: 214, pulled_at: 1798761600}
+```
+
+`state` is `held`; `blocking-only` when codesafe has not been reached for 24 hours, and only the rules that block
+still hold; `none` before the first pull; `unreadable` when codesafe refused the key or sent rules this version
+does not know. Under the last two every request passes. It suits your own monitoring, not a public page.
+
 ### The refusals of one account
 
 ```js
@@ -272,7 +318,8 @@ const codesafe = require('@ovos-media/codesafe-client') as typeof import('@ovos-
 - The report of an event loop that stood still lists the open requests by method and path without the query, and
   a GraphQL call's operation name. `init({stallMs: 0})` turns the watch off.
 - Every report and every minute's traffic counters name this client's version and the server they come from, by
-  the machine's host name. A report names the `server` the app gives in its own `context` or call instead.
+  the machine's host name; each pull of the Shield's rules names that server too. A report names the `server` the
+  app gives in its own `context` or call instead.
 - Reports are capped per minute, so an error storm or a scan cannot flood the instance.
 
 ## Development

@@ -279,6 +279,37 @@ export interface ShieldOptions extends CallerOptions {
 	credential?: ((host: any) => boolean | null | undefined) | null;
 }
 
+/** socketShield()'s options: expressShield()'s, each a function of the upgrade's request. */
+export interface SocketOptions extends Omit<ShieldOptions, 'later' | 'folder'> {
+	/** where the operations sent over the connection have an address over HTTP, as `/graphql`. Default: the upgrade's own. */
+	path?: string;
+	/** closes the connection of this upgrade's request. Without it the socket is destroyed. */
+	close?: ((req: any) => void) | null;
+}
+
+/** socketShield()'s three calls: each says whether the Shield refuses, and none throws. */
+export interface SocketShield {
+	/** the connection as the GET it is, before a library takes it. With `socket` the refusal is written and the socket closed. */
+	upgrade: (req: any, socket?: any) => boolean;
+	/** the connection again, once the app knows who is calling. A later call replaces the caller. */
+	caller: (req: any, told?: CallerTold | null) => boolean;
+	/** one operation, before it runs, as the POST with this JSON body, parsed or as text */
+	message: (req: any, body: unknown) => boolean;
+}
+
+/** What Kernel's standing() answers of the rules a process holds. */
+export interface RulesHeld {
+	/** `blocking-only` past the ceiling; under `none` and `unreadable` every request passes */
+	state: 'held' | 'blocking-only' | 'none' | 'unreadable';
+	/** the match rules, rate rules and virtual patches judged now, and how many of them block */
+	rules: number;
+	blocking: number;
+	/** the listed addresses */
+	addresses: number;
+	/** when codesafe last confirmed the rules, unix seconds; 0 where none are held */
+	pulled_at: number;
+}
+
 /** A Koa middleware. The context is typed `any`, so any version of Koa mounts it. */
 export type KoaMiddleware = (ctx: any, next: () => Promise<any>) => Promise<any>;
 
@@ -383,6 +414,8 @@ export const REPORT_WAIT_MS: number;
 export const LOOK_WAIT_MS: number;
 /** How many requests of a kernel wait so at a time. */
 export const LOOKS_WAITING_MAX: number;
+/** How often the open WebSocket connections are held against the kernel's rules, in ms. */
+export const SOCKET_CHECK_MS: number;
 /** The browser's Fetch Metadata headers a report carries. */
 export const FETCH_HEADERS: string[];
 export const FETCH_VALUE_MAX: number;
@@ -487,6 +520,12 @@ export function koaShield(kernel: Kernel, options: ShieldOptions): KoaMiddleware
 
 /** The same for Express, connect and node:http. */
 export function expressShield(kernel: Kernel, options: ShieldOptions): ExpressMiddleware;
+
+/**
+ * WebSocket connections, which pass no middleware: beside koaShield() or expressShield() on the same
+ * kernel. An open connection is judged again once the kernel holds other rules.
+ */
+export function socketShield(kernel: Kernel, options: SocketOptions): SocketShield;
 
 /**
  * What an adapter tells the kernel of one request. The kernel never reads a request object: an
@@ -730,6 +769,13 @@ export class Kernel {
 	static readonly HEADER_KINDS: string;
 	static readonly HEADER_PLATFORMS: string;
 	static readonly HEADER_VERSION: string;
+	/** the machine's name a pull carries */
+	static readonly HEADER_SERVER: string;
+	/** standing()'s states */
+	static readonly HOLDS: 'held';
+	static readonly HOLDS_BLOCKING: 'blocking-only';
+	static readonly HOLDS_NONE: 'none';
+	static readonly HOLDS_UNREADABLE: 'unreadable';
 	/** the response header the decoy's path is handed in */
 	static readonly HEADER_BAIT: string;
 	static readonly PLATFORM_CORE: 'core';
@@ -749,6 +795,8 @@ export class Kernel {
 	
 	/** the key a stored ruleset is sealed under, derived from an API key; '' for none */
 	static sealKey(apiKey: string): string;
+	/** the machine's name as its reports and pulls spell it; '' for none */
+	static serverName(name?: string | null): string;
 	
 	constructor(options: KernelOptions);
 	
@@ -774,6 +822,8 @@ export class Kernel {
 	kinds(): string;
 	/** the cached ruleset; null without a store */
 	ruleset(): Ruleset | null;
+	/** Whether this process holds rules, and since when: for the app's own health check. No pull, no network, never throws. */
+	standing(now?: number): RulesHeld;
 	
 	/** The conditional GET of the project's rules. Never rejects. */
 	pull(consent: Consent, now?: number, force?: boolean): Promise<PullResult>;

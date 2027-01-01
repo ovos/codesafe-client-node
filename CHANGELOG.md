@@ -3,6 +3,21 @@
 Each entry names the wire string the client sends with every report (`CLIENT`, `node-client/<date>.<n>`),
 which is how a codesafe instance shows what a service runs.
 
+## 1.0.10
+
+2027-01-01. Wire string `node-client/2027.01.01.1`. `shield.mjs` changes; the client module changes in that string
+alone, and `shield-wordpress.mjs` is the file of 1.0.4, byte for byte. A host's code changes nowhere unless it takes
+one of the new calls. Update the codesafe instance first, as for every version.
+
+- **The Shield judges WebSocket connections.** `socketShield(kernel, options)` stands beside `koaShield()` or
+  `expressShield()` and has three calls: `upgrade()` for the connection as it comes, `caller()` once the app knows
+  who is calling, `message()` for each operation sent over it. Until now a listed address could open a connection,
+  and a virtual patch for a GraphQL operation held over HTTP alone. An open connection is judged again within five
+  seconds when the rules change, so a block reaches one that has been open for hours.
+- **A service can ask whether it holds rules, and since when.** `kernel.standing()` answers the state, the number of
+  rules, how many of them block, the listed addresses and the second codesafe last confirmed them, without a pull.
+- Each pull names the server it comes from (`X-Shield-Server`, the host name as the reports spell it).
+
 ## 1.0.9
 
 2026-12-31. Wire string `node-client/2026.12.31.1`. `shield.mjs` changes; the client module changes in that string
